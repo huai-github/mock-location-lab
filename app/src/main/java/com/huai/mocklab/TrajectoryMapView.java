@@ -163,7 +163,7 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
         pendingFitRoute = null;
         centerLat = WebMercator.clampLatitude(point.latitude);
         centerLon = WebMercator.wrapLongitude(point.longitude);
-        zoom = WebMercator.clamp(targetZoom, MIN_ZOOM, MAX_ZOOM);
+        zoom = (float) WebMercator.clamp(targetZoom, MIN_ZOOM, MAX_ZOOM);
         invalidate();
     }
 
@@ -406,7 +406,7 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
         final double centerWorldX = WebMercator.lonToNormX(centerLon) * worldAtTileZoom;
         final double centerWorldY = WebMercator.latToNormY(centerLat) * worldAtTileZoom;
         final int tilesPerAxis = 1 << tileZ;
-        final double scaledTile = tileSizePx * scale;
+        final float scaledTile = tileSizePx * scale;
         final double minWorldX = centerWorldX - (w / 2.0) / scale;
         final double maxWorldX = centerWorldX + (w / 2.0) / scale;
         final double minWorldY = centerWorldY - (h / 2.0) / scale;
