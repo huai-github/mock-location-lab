@@ -81,6 +81,8 @@ public class MainActivitySmokeTest {
         TextView save = findExact(decor, "＋ 保存当前点");
         assertNotNull(save);
         save.performClick();
+        // Dialog.show() delivers its onShow callback through the main looper.
+        idleMainLooper();
         AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
         assertNotNull(dialog);
         EditText nameInput = findFirstEditText(dialog.getWindow().getDecorView());
@@ -113,6 +115,7 @@ public class MainActivitySmokeTest {
         latField.setText("39.909000");
         lonField.setText("116.398000");
         save.performClick();
+        idleMainLooper();
         dialog = ShadowAlertDialog.getLatestAlertDialog();
         assertNotNull(dialog);
         nameInput = findFirstEditText(dialog.getWindow().getDecorView());
