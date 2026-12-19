@@ -86,17 +86,18 @@ public class MainActivitySmokeTest {
         EditText nameInput = findFirstEditText(dialog.getWindow().getDecorView());
         assertNotNull(nameInput);
         nameInput.setText("  公司  ");
+        assertEquals("  公司  ", nameInput.getText().toString());
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
         idleMainLooper();
 
-        assertNotNull(findExact(decor, "公司"));
-        assertNotNull(findExact(decor, "选用"));
-        assertNotNull(findExact(decor, "删除"));
         List<FavoritePlace> saved = new FavoriteStore(activity).load();
-        assertEquals(1, saved.size());
+        assertEquals("保存应写入持久化存储", 1, saved.size());
         assertEquals("公司", saved.get(0).name);
         assertEquals(31.230416, saved.get(0).latitude, 1e-9);
         assertEquals(121.473701, saved.get(0).longitude, 1e-9);
+        assertNotNull(findExact(decor, "公司"));
+        assertNotNull(findExact(decor, "选用"));
+        assertNotNull(findExact(decor, "删除"));
 
         // Choosing a saved place fills the coordinate inputs.
         latField.setText("0");
