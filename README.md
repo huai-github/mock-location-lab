@@ -28,12 +28,12 @@
 - 最低系统：Android 8.0（API 26）
 - 编译/目标：compileSdk 34 / targetSdk 34
 - 包名：`com.huai.mocklab`
-- 版本：`1.0.0`（versionCode 1）
+- 版本：`1.0.1`（versionCode 2）
 
 安装方式任选其一：
 
 ```bash
-adb install -r MockLocationLab-v1.0.0-debug.apk
+adb install -r MockLocationLab-v1.0.1-debug.apk
 ```
 
 或把 APK 传到手机后，在文件管理器中允许“安装未知应用”并点击安装。
@@ -49,6 +49,11 @@ adb install -r MockLocationLab-v1.0.0-debug.apk
 3. 打开应用，点击“运行前检查”中的 **授权**，允许“精确位置”和通知权限。
    若系统只授予大致位置，需要重新选择精确位置；没有精确位置权限时无法完成模拟。
 4. 两项检查均显示绿色状态后即可开始。返回应用时也会自动刷新检查结果。
+
+> 如果之前安装过 `1.0.0`，由于它是另一台云端构建机用临时调试密钥签名的，
+> 请先卸载旧版，再安装 `1.0.1`。新版清单补上了系统应用选择器要求的
+> `android.permission.ACCESS_MOCK_LOCATION` 候选声明，因此会出现在
+> “选择模拟位置信息应用”列表中；实际授权仍由开发者选项中的手动选择控制。
 
 ## 使用说明
 
@@ -86,7 +91,9 @@ adb install -r MockLocationLab-v1.0.0-debug.apk
 
 ## 实现说明与测试边界
 
-- 应用只声明定位、前台服务和通知权限，**没有 `INTERNET` 权限**，不收集或上传数据。
+- 应用只声明定位、模拟位置候选标记、前台服务和通知权限，**没有 `INTERNET` 权限**，
+  不收集或上传数据。`ACCESS_MOCK_LOCATION` 仅作为系统应用选择器的候选标记，
+  正常安装时不会被授予；应用每次运行前仍会检查 AppOps 是否由用户显式允许。
 - 会话由 `MockLocationService` 前台服务（`foregroundServiceType="location"`）承载，
   `MockLocationController` 向系统的 `gps` 和 `network` 测试提供者推送位置。
   Android 12+ 显式设置 `Location.setMock(true)`；更早版本由系统测试提供者自动标记。

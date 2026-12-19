@@ -41,16 +41,25 @@ jobs:
         if: success()
         run: |
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/MockLocationLab-v1.0.0-debug.apk
-          sha256sum dist/MockLocationLab-v1.0.0-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk dist/MockLocationLab-v1.0.1-debug.apk
+          sha256sum dist/MockLocationLab-v1.0.1-debug.apk
 
       - name: Verify APK signature and manifest
         if: success()
         run: |
           BUILD_TOOLS_DIR="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
           echo "Using $BUILD_TOOLS_DIR"
-          "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs dist/MockLocationLab-v1.0.0-debug.apk
-          "$BUILD_TOOLS_DIR/aapt2" dump badging dist/MockLocationLab-v1.0.0-debug.apk | grep -E '^(package:|sdkVersion:|targetSdkVersion:|application-label:|uses-permission:)'
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs dist/MockLocationLab-v1.0.1-debug.apk
+          "$BUILD_TOOLS_DIR/aapt2" dump badging dist/MockLocationLab-v1.0.1-debug.apk > dist/badging.txt
+          grep -E '^(package:|sdkVersion:|targetSdkVersion:|application-label:|uses-permission:)' dist/badging.txt
+          grep -q "package: name='com.huai.mocklab' versionCode='2' versionName='1.0.1'" dist/badging.txt
+          grep -q "uses-permission: name='android.permission.ACCESS_MOCK_LOCATION'" dist/badging.txt
+          grep -q "uses-permission: name='android.permission.ACCESS_FINE_LOCATION'" dist/badging.txt
+          grep -q "uses-permission: name='android.permission.FOREGROUND_SERVICE_LOCATION'" dist/badging.txt
+          if grep -q "uses-permission: name='android.permission.INTERNET'" dist/badging.txt; then
+            echo "Unexpected INTERNET permission"
+            exit 1
+          fi
 
       - name: Upload test report
         if: always()
@@ -68,6 +77,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: mocklab-debug-apk
-          path: dist/MockLocationLab-v1.0.0-debug.apk
+          path: dist/MockLocationLab-v1.0.1-debug.apk
           if-no-files-found: error
           retention-days: 14

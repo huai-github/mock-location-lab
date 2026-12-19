@@ -4,6 +4,12 @@
     <!-- Location is used for the official Android mock-location provider. -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!--
+      Candidate marker required by Settings' "Select mock location app" picker.
+      This legacy signature|development permission is not granted to normal apps;
+      actual access is controlled by the user's selection (AppOps MOCK_LOCATION).
+    -->
+    <uses-permission android:name="android.permission.ACCESS_MOCK_LOCATION" />
     <!-- Keeps a running simulation alive while the app is in the background. -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />

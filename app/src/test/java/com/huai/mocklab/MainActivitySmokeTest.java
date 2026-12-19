@@ -41,7 +41,8 @@ public class MainActivitySmokeTest {
 
         TextView pause = findExact(decor, "暂停");
         assertNotNull(pause);
-        assertEquals(View.GONE, pause.getParent().getVisibility());
+        assertTrue(pause.getParent() instanceof View);
+        assertEquals(View.GONE, ((View) pause.getParent()).getVisibility());
 
         // Defaults are rendered into the six editable fields.
         assertNotNull(findExact(decor, "39.908722"));
