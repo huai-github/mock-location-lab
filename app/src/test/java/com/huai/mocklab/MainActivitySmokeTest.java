@@ -5,6 +5,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import android.app.AlertDialog;
+import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.EditText;
@@ -14,6 +15,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.Shadows;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowAlertDialog;
@@ -85,6 +87,7 @@ public class MainActivitySmokeTest {
         assertNotNull(nameInput);
         nameInput.setText("  公司  ");
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        idleMainLooper();
 
         assertNotNull(findExact(decor, "公司"));
         assertNotNull(findExact(decor, "选用"));
@@ -101,6 +104,7 @@ public class MainActivitySmokeTest {
         TextView use = findExact(decor, "选用");
         assertNotNull(use);
         use.performClick();
+        idleMainLooper();
         assertEquals("31.230416", ((EditText) findExact(decor, "31.230416")).getText().toString());
         assertEquals("121.473701", ((EditText) findExact(decor, "121.473701")).getText().toString());
 
@@ -114,6 +118,7 @@ public class MainActivitySmokeTest {
         assertNotNull(nameInput);
         nameInput.setText("公司");
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        idleMainLooper();
         saved = new FavoriteStore(activity).load();
         assertEquals(1, saved.size());
         assertEquals(39.909000, saved.get(0).latitude, 1e-9);
@@ -122,6 +127,7 @@ public class MainActivitySmokeTest {
         TextView delete = findExact(decor, "删除");
         assertNotNull(delete);
         delete.performClick();
+        idleMainLooper();
         assertTrue(new FavoriteStore(activity).load().isEmpty());
         assertNotNull(findByFragment(decor, "还没有保存的地点"));
 
@@ -204,5 +210,9 @@ public class MainActivitySmokeTest {
             }
         }
         return null;
+    }
+
+    private static void idleMainLooper() {
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
     }
 }
