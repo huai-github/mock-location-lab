@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">虚拟定位测试台</string>
+    <string name="channel_name">模拟定位会话</string>
+    <string name="channel_description">显示正在运行的虚拟定位测试会话</string>
+</resources>
