@@ -44,6 +44,14 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk dist/MockLocationLab-v1.0.0-debug.apk
           sha256sum dist/MockLocationLab-v1.0.0-debug.apk
 
+      - name: Verify APK signature and manifest
+        if: success()
+        run: |
+          BUILD_TOOLS_DIR="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
+          echo "Using $BUILD_TOOLS_DIR"
+          "$BUILD_TOOLS_DIR/apksigner" verify --verbose --print-certs dist/MockLocationLab-v1.0.0-debug.apk
+          "$BUILD_TOOLS_DIR/aapt2" dump badging dist/MockLocationLab-v1.0.0-debug.apk | grep -E '^(package:|sdkVersion:|targetSdkVersion:|application-label:|uses-permission:)'
+
       - name: Upload test report
         if: always()
         uses: actions/upload-artifact@v4
