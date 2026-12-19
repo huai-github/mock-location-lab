@@ -1,15 +1,18 @@
 package com.huai.mocklab;
 
 import android.content.Context;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Shader;
-import android.graphics.Typeface;
 import android.os.SystemClock;
 import android.util.AttributeSet;
+import android.view.GestureDetector;
+import android.view.MotionEvent;
+import android.view.ScaleGestureDetector;
 import android.view.View;
 
 import java.util.ArrayList;
@@ -18,15 +21,23 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Offline schematic coordinate canvas. It deliberately does not download map
- * tiles: the grid, route, accuracy circle and simulated marker are all drawn
- * locally so the test tool works without network access.
+ * Interactive OpenStreetMap raster map with route and marker overlays.
+ *
+ * <p>Drag to pan, pinch or use the buttons to zoom, and tap to select a
+ * coordinate. Tiles are cached locally. When tiles cannot be downloaded the
+ * view falls back to a schematic grid and still allows coordinate picking.</p>
  */
-public final class TrajectoryMapView extends View {
-    private static final double METERS_PER_DEG_LAT = 110_540.0;
-    private static final double METERS_PER_DEG_LON_EQUATOR = 111_320.0;
+public final class TrajectoryMapView extends View implements TileRepository.Callback {
+    public interface OnPointSelectedListener {
+        void onPointSelected(GeoPoint point);
+    }
+
+    public static final float MIN_ZOOM = 3f;
+    public static final float MAX_ZOOM = 19f;
+    private static final int SOURCE_TILE_SIZE = 256;
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint tilePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path clipPath = new Path();
     private final Path routePath = new Path();
@@ -34,15 +45,25 @@ public final class TrajectoryMapView extends View {
     private final RectF rect = new RectF();
     private final float density;
     private final float scaledDensity;
+    private final float tileSizePx;
+    private final TileRepository tileRepository;
+    private final GestureDetector gestureDetector;
+    private final ScaleGestureDetector scaleDetector;
 
+    private float zoom = 15f;
+    private double centerLat = 39.908722;
+    private double centerLon = 116.397499;
     private List<GeoPoint> route = Collections.emptyList();
-    private GeoPoint marker = new GeoPoint(0.0, 0.0);
+    private List<GeoPoint> pendingFitRoute = null;
+    private GeoPoint marker = new GeoPoint(39.908722, 116.397499);
     private double accuracyMeters = 5.0;
     private double bearingDegrees = 0.0;
     private double speedMps = 0.0;
     private boolean routeMode = false;
     private boolean loop = false;
     private boolean animate = false;
+    private boolean hadTileFailure = false;
+    private OnPointSelectedListener pointSelectedListener;
 
     public TrajectoryMapView(Context context) {
         this(context, null);
@@ -52,11 +73,62 @@ public final class TrajectoryMapView extends View {
         super(context, attrs);
         density = context.getResources().getDisplayMetrics().density;
         scaledDensity = context.getResources().getDisplayMetrics().scaledDensity;
+        tileSizePx = SOURCE_TILE_SIZE * density;
+        tileRepository = TileRepository.getInstance(context);
         textPaint.setTextAlign(Paint.Align.CENTER);
+        gestureDetector = new GestureDetector(context, new GestureDetector.SimpleOnGestureListener() {
+            @Override
+            public boolean onDown(MotionEvent e) {
+                return true;
+            }
+
+            @Override
+            public boolean onScroll(MotionEvent e1, MotionEvent e2, float distanceX, float distanceY) {
+                if (scaleDetector.isInProgress()) {
+                    return false;
+                }
+                panBy(distanceX, distanceY);
+                return true;
+            }
+
+            @Override
+            public boolean onSingleTapConfirmed(MotionEvent e) {
+                if (scaleDetector.isInProgress()) {
+                    return false;
+                }
+                performClick();
+                GeoPoint picked = WebMercator.screenToGeo(centerLat, centerLon, zoom, tileSizePx,
+                        getWidth(), getHeight(), e.getX(), e.getY());
+                if (pointSelectedListener != null) {
+                    pointSelectedListener.onPointSelected(picked);
+                }
+                return true;
+            }
+        });
+        scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            @Override
+            public boolean onScale(ScaleGestureDetector detector) {
+                float factor = detector.getScaleFactor();
+                if (!Float.isFinite(factor) || factor <= 0f) {
+                    return false;
+                }
+                zoomAround((float) (Math.log(factor) / Math.log(2.0)), detector.getFocusX(), detector.getFocusY());
+                return true;
+            }
+        });
         setWillNotDraw(false);
+        setFocusable(true);
+        setClickable(true);
+        setContentDescription("交互地图：拖动平移，双指缩放，轻触选择坐标");
+    }
+
+    public void setOnPointSelectedListener(OnPointSelectedListener listener) {
+        this.pointSelectedListener = listener;
     }
 
     /**
+     * Updates the overlays without changing the user's current viewport.
+     *
      * @param routePoints waypoints to draw (empty for point mode)
      * @param position    the marker to draw
      * @param accuracy    horizontal accuracy radius in metres
@@ -79,6 +151,179 @@ public final class TrajectoryMapView extends View {
         invalidate();
     }
 
+    public float getZoom() {
+        return zoom;
+    }
+
+    /** Moves the viewport to a coordinate at the requested zoom. */
+    public void focusOn(GeoPoint point, float targetZoom) {
+        if (point == null) {
+            return;
+        }
+        pendingFitRoute = null;
+        centerLat = WebMercator.clampLatitude(point.latitude);
+        centerLon = WebMercator.wrapLongitude(point.longitude);
+        zoom = WebMercator.clamp(targetZoom, MIN_ZOOM, MAX_ZOOM);
+        invalidate();
+    }
+
+    /** Fits the given waypoints into the viewport with breathing room. */
+    public void fitRoute(List<GeoPoint> points) {
+        if (points == null || points.isEmpty()) {
+            return;
+        }
+        if (points.size() == 1) {
+            focusOn(points.get(0), 15f);
+            return;
+        }
+        pendingFitRoute = new ArrayList<>(points);
+        if (getWidth() > 0 && getHeight() > 0) {
+            List<GeoPoint> pending = pendingFitRoute;
+            pendingFitRoute = null;
+            fitRouteInternal(pending);
+        }
+    }
+
+    private void fitRouteInternal(List<GeoPoint> points) {
+        int width = getWidth();
+        int height = getHeight();
+        if (width <= 0 || height <= 0 || points == null || points.isEmpty()) {
+            return;
+        }
+        double refX = WebMercator.lonToNormX(points.get(0).longitude);
+        double minX = Double.POSITIVE_INFINITY;
+        double maxX = Double.NEGATIVE_INFINITY;
+        double minY = Double.POSITIVE_INFINITY;
+        double maxY = Double.NEGATIVE_INFINITY;
+        for (GeoPoint point : points) {
+            double dx = WebMercator.lonToNormX(point.longitude) - refX;
+            if (dx > 0.5) {
+                dx -= 1.0;
+            } else if (dx < -0.5) {
+                dx += 1.0;
+            }
+            double x = refX + dx;
+            double y = WebMercator.latToNormY(point.latitude);
+            minX = Math.min(minX, x);
+            maxX = Math.max(maxX, x);
+            minY = Math.min(minY, y);
+            maxY = Math.max(maxY, y);
+        }
+        double spanX = Math.max(1e-12, maxX - minX);
+        double spanY = Math.max(1e-12, maxY - minY);
+        double availableWidth = Math.max(dp(20), width - dp(54) * 2.0);
+        double availableHeight = Math.max(dp(20), height - dp(58) * 2.0);
+        double zoomForX = Math.log(availableWidth / (tileSizePx * spanX)) / Math.log(2.0);
+        double zoomForY = Math.log(availableHeight / (tileSizePx * spanY)) / Math.log(2.0);
+        double best = Math.min(zoomForX, zoomForY);
+        zoom = (float) WebMercator.clamp(best, MIN_ZOOM, MAX_ZOOM);
+        double centerX = (minX + maxX) / 2.0;
+        double centerY = (minY + maxY) / 2.0;
+        setCenterNormalized(centerX, centerY);
+        invalidate();
+    }
+
+    public void zoomIn() {
+        zoomAtCenterBy(1f);
+    }
+
+    public void zoomOut() {
+        zoomAtCenterBy(-1f);
+    }
+
+    private void zoomAtCenterBy(float delta) {
+        pendingFitRoute = null;
+        float next = (float) WebMercator.clamp(zoom + delta, MIN_ZOOM, MAX_ZOOM);
+        if (next != zoom) {
+            zoom = next;
+            invalidate();
+        }
+    }
+
+    private void zoomAround(float deltaZoom, float focusX, float focusY) {
+        if (!Float.isFinite(deltaZoom) || deltaZoom == 0f) {
+            return;
+        }
+        pendingFitRoute = null;
+        float next = (float) WebMercator.clamp(zoom + deltaZoom, MIN_ZOOM, MAX_ZOOM);
+        if (next == zoom) {
+            return;
+        }
+        int width = getWidth();
+        int height = getHeight();
+        double oldWorld = WebMercator.worldSize(tileSizePx, zoom);
+        double focusNormX = WebMercator.lonToNormX(centerLon) + (focusX - width / 2.0) / oldWorld;
+        double focusNormY = WebMercator.latToNormY(centerLat) + (focusY - height / 2.0) / oldWorld;
+        double newWorld = WebMercator.worldSize(tileSizePx, next);
+        double centerX = focusNormX - (focusX - width / 2.0) / newWorld;
+        double centerY = focusNormY - (focusY - height / 2.0) / newWorld;
+        zoom = next;
+        setCenterNormalized(centerX, centerY);
+        invalidate();
+    }
+
+    private void panBy(double distanceX, double distanceY) {
+        pendingFitRoute = null;
+        double world = WebMercator.worldSize(tileSizePx, zoom);
+        double normX = WebMercator.lonToNormX(centerLon) + distanceX / world;
+        double normY = WebMercator.latToNormY(centerLat) + distanceY / world;
+        setCenterNormalized(normX, normY);
+        invalidate();
+    }
+
+    private void setCenterNormalized(double normX, double normY) {
+        double wrapped = normX - Math.floor(normX);
+        double clampedY = WebMercator.clamp(normY, 0.0, 1.0);
+        centerLon = WebMercator.normXToLon(wrapped);
+        centerLat = WebMercator.normYToLat(clampedY);
+    }
+
+    @Override
+    public boolean performClick() {
+        super.performClick();
+        return true;
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            if (getParent() != null) {
+                getParent().requestDisallowInterceptTouchEvent(true);
+            }
+        }
+        scaleDetector.onTouchEvent(event);
+        gestureDetector.onTouchEvent(event);
+        if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+            if (getParent() != null) {
+                getParent().requestDisallowInterceptTouchEvent(false);
+            }
+        }
+        return true;
+    }
+
+    @Override
+    protected void onSizeChanged(int w, int h, int oldw, int oldh) {
+        super.onSizeChanged(w, h, oldw, oldh);
+        if (pendingFitRoute != null && w > 0 && h > 0) {
+            List<GeoPoint> pending = pendingFitRoute;
+            pendingFitRoute = null;
+            fitRouteInternal(pending);
+        }
+    }
+
+    @Override
+    public void onTileLoaded(int z, int x, int y, Bitmap bitmap) {
+        hadTileFailure = false;
+        invalidate();
+    }
+
+    @Override
+    public void onTileFailed(int z, int x, int y) {
+        hadTileFailure = true;
+        invalidate();
+    }
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
@@ -87,146 +332,110 @@ public final class TrajectoryMapView extends View {
         if (w <= 0 || h <= 0) {
             return;
         }
-        final float radius = dp(18);
+        final float corner = dp(18);
         clipPath.reset();
         rect.set(0, 0, w, h);
-        clipPath.addRoundRect(rect, radius, radius, Path.Direction.CW);
+        clipPath.addRoundRect(rect, corner, corner, Path.Direction.CW);
         int save = canvas.save();
         canvas.clipPath(clipPath);
 
         paint.setStyle(Paint.Style.FILL);
         paint.setShader(new LinearGradient(0, 0, w, h,
-                new int[]{0xFF122A42, 0xFF0A1729}, null, Shader.TileMode.CLAMP));
+                new int[]{0xFF10283F, 0xFF091727}, null, Shader.TileMode.CLAMP));
         canvas.drawRect(rect, paint);
         paint.setShader(null);
 
-        final double refLat = marker.latitude;
-        final double refLon = marker.longitude;
-        final double cosLat = Math.cos(Math.toRadians(refLat));
+        drawBackgroundGrid(canvas, w, h);
+        int[] tileCounts = drawTiles(canvas, w, h);
+        final int drawnTiles = tileCounts[0];
+        final int missingTiles = tileCounts[1];
 
-        double minX = 0.0;
-        double maxX = 0.0;
-        double minY = 0.0;
-        double maxY = 0.0;
-        if (routeMode && route.size() > 1) {
-            boolean first = true;
-            for (GeoPoint point : route) {
-                double x = offsetX(point.longitude - refLon) * METERS_PER_DEG_LON_EQUATOR * cosLat;
-                double y = (point.latitude - refLat) * METERS_PER_DEG_LAT;
-                if (first) {
-                    minX = maxX = x;
-                    minY = maxY = y;
-                    first = false;
-                } else {
-                    minX = Math.min(minX, x);
-                    maxX = Math.max(maxX, x);
-                    minY = Math.min(minY, y);
-                    maxY = Math.max(maxY, y);
-                }
-            }
-            minX = Math.min(minX, 0.0);
-            maxX = Math.max(maxX, 0.0);
-            minY = Math.min(minY, 0.0);
-            maxY = Math.max(maxY, 0.0);
-        }
+        final double world = WebMercator.worldSize(tileSizePx, zoom);
+        final double pixelsPerMeter = world / (2.0 * Math.PI * GeoUtils.EARTH_RADIUS_METERS
+                * Math.max(0.02, Math.cos(Math.toRadians(WebMercator.clampLatitude(centerLat)))));
+        double[] markerPoint = WebMercator.geoToScreen(centerLat, centerLon, zoom, tileSizePx, getWidth(), getHeight(),
+                marker.latitude, marker.longitude);
+        final float markerX = (float) markerPoint[0];
+        final float markerY = (float) markerPoint[1];
 
-        float pixelsPerMeter;
-        double centerDx;
-        double centerDy;
-        if (routeMode && route.size() > 1) {
-            double spanX = Math.max(1e-9, maxX - minX);
-            double spanY = Math.max(1e-9, maxY - minY);
-            double availableW = Math.max(1.0, w - dp(30) * 2.0);
-            double availableH = Math.max(1.0, h - dp(36) * 2.0);
-            double fit = Math.min(availableW / spanX, availableH / spanY);
-            pixelsPerMeter = (float) Math.min(fit, 1.8 * density);
-            centerDx = (minX + maxX) / 2.0;
-            centerDy = (minY + maxY) / 2.0;
-        } else {
-            pixelsPerMeter = 0.75f * density;
-            centerDx = 0.0;
-            centerDy = 0.0;
-        }
-
-        final float originX = (float) (w / 2.0 - centerDx * pixelsPerMeter);
-        final float originY = (float) (h / 2.0 + centerDy * pixelsPerMeter);
-
-        drawGrid(canvas, w, h, pixelsPerMeter);
-
-        final float markerX = originX;
-        final float markerY = originY;
-
-        // Horizontal accuracy estimate around the simulated fix.
         float accuracyPx = (float) (accuracyMeters * pixelsPerMeter);
         if (accuracyPx > dp(1.5f)) {
-            float bounded = Math.min(accuracyPx, Math.max(w, h) * 2.5f);
+            float bounded = Math.min(accuracyPx, Math.max(w, h) * 3f);
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(Ui.withAlpha(Ui.BLUE, 24));
+            paint.setColor(Ui.withAlpha(Ui.BLUE, 34));
             canvas.drawCircle(markerX, markerY, bounded, paint);
             paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(Math.max(1f, dp(1f)));
-            paint.setColor(Ui.withAlpha(Ui.BLUE, 90));
+            paint.setStrokeWidth(Math.max(1f, dp(1.2f)));
+            paint.setColor(Ui.withAlpha(Ui.BLUE, 150));
             canvas.drawCircle(markerX, markerY, bounded, paint);
         }
 
         drawRoute(canvas);
         drawCompass(canvas, w);
         drawScaleBar(canvas, h, pixelsPerMeter);
-        drawBadge(canvas);
+        drawHintBadge(canvas);
         drawMarker(canvas, markerX, markerY);
 
+        if (drawnTiles == 0 && missingTiles > 0) {
+            drawTileStatus(canvas, w, h);
+        }
         canvas.restoreToCount(save);
         if (animate) {
             postInvalidateOnAnimation();
         }
     }
 
-    private static double offsetX(double longitudeDifference) {
-        double value = longitudeDifference;
-        while (value > 180.0) {
-            value -= 360.0;
-        }
-        while (value < -180.0) {
-            value += 360.0;
-        }
-        return value;
-    }
-
-    private void drawGrid(Canvas canvas, float w, float h, float pixelsPerMeter) {
-        double targetMeters = (68.0 * density) / pixelsPerMeter;
-        double stepMeters = niceStep(targetMeters, true);
-        float spacing = (float) (stepMeters * pixelsPerMeter);
-        if (spacing < dp(8)) {
-            return;
-        }
+    private void drawBackgroundGrid(Canvas canvas, float w, float h) {
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(Math.max(1f, dp(0.6f)));
-        paint.setColor(0x1A7EB6D9);
-        float minor = spacing / 2f;
-        float startX = (w / 2f) % minor;
-        for (float x = startX; x < w; x += minor) {
+        paint.setColor(0x167EB6D9);
+        float spacing = dp(38);
+        for (float x = 0; x < w; x += spacing) {
             canvas.drawLine(x, 0, x, h, paint);
         }
-        float startY = (h / 2f) % minor;
-        for (float y = startY; y < h; y += minor) {
+        for (float y = 0; y < h; y += spacing) {
             canvas.drawLine(0, y, w, y, paint);
         }
-        paint.setColor(0x2A7EB6D9);
-        float majorStartX = (w / 2f) % spacing;
-        for (float x = majorStartX; x < w; x += spacing) {
-            canvas.drawLine(x, 0, x, h, paint);
+    }
+
+    /** Draws visible tiles and returns {drawnFromCacheCount, missingCount}. */
+    private int[] drawTiles(Canvas canvas, float w, float h) {
+        final int tileZ = (int) WebMercator.clamp(Math.round(zoom), MIN_ZOOM, MAX_ZOOM);
+        final float scale = (float) Math.pow(2.0, zoom - tileZ);
+        final double worldAtTileZoom = WebMercator.worldSize(tileSizePx, tileZ);
+        final double centerWorldX = WebMercator.lonToNormX(centerLon) * worldAtTileZoom;
+        final double centerWorldY = WebMercator.latToNormY(centerLat) * worldAtTileZoom;
+        final int tilesPerAxis = 1 << tileZ;
+        final double scaledTile = tileSizePx * scale;
+        final double minWorldX = centerWorldX - (w / 2.0) / scale;
+        final double maxWorldX = centerWorldX + (w / 2.0) / scale;
+        final double minWorldY = centerWorldY - (h / 2.0) / scale;
+        final double maxWorldY = centerWorldY + (h / 2.0) / scale;
+        final int startX = (int) Math.floor(minWorldX / tileSizePx);
+        final int endX = (int) Math.floor(maxWorldX / tileSizePx);
+        final int startY = Math.max(0, (int) Math.floor(minWorldY / tileSizePx));
+        final int endY = Math.min(tilesPerAxis - 1, (int) Math.floor(maxWorldY / tileSizePx));
+        int drawn = 0;
+        int missing = 0;
+        for (int ty = startY; ty <= endY; ty++) {
+            for (int rawTx = startX; rawTx <= endX; rawTx++) {
+                int tx = ((rawTx % tilesPerAxis) + tilesPerAxis) % tilesPerAxis;
+                float left = (float) (w / 2.0 + (rawTx * tileSizePx - centerWorldX) * scale);
+                float top = (float) (h / 2.0 + (ty * tileSizePx - centerWorldY) * scale);
+                rect.set(left, top, left + scaledTile + 0.8f, top + scaledTile + 0.8f);
+                Bitmap tile = tileRepository.getOrRequest(tileZ, tx, ty, this);
+                if (tile != null && !tile.isRecycled()) {
+                    canvas.drawBitmap(tile, null, rect, tilePaint);
+                    drawn++;
+                } else {
+                    paint.setStyle(Paint.Style.FILL);
+                    paint.setColor(((tx + ty) & 1) == 0 ? 0xFF0E2033 : 0xFF0C1B2C);
+                    canvas.drawRect(rect, paint);
+                    missing++;
+                }
+            }
         }
-        float majorStartY = (h / 2f) % spacing;
-        for (float y = majorStartY; y < h; y += spacing) {
-            canvas.drawLine(0, y, w, y, paint);
-        }
-        // Small crosshair ticks at the centre of the viewport.
-        paint.setColor(0x55A8D8EA);
-        float cx = w / 2f;
-        float cy = h / 2f;
-        float tick = dp(5);
-        canvas.drawLine(cx - tick, cy, cx + tick, cy, paint);
-        canvas.drawLine(cx, cy - tick, cx, cy + tick, paint);
+        return new int[]{drawn, missing};
     }
 
     private void drawRoute(Canvas canvas) {
@@ -234,64 +443,15 @@ public final class TrajectoryMapView extends View {
             return;
         }
         final int count = route.size();
-        final double refLat = marker.latitude;
-        final double refLon = marker.longitude;
-        final double cosLat = Math.cos(Math.toRadians(refLat));
-        // Recompute the transform exactly as in onDraw.
-        double minX = 0.0;
-        double maxX = 0.0;
-        double minY = 0.0;
-        double maxY = 0.0;
-        boolean hasBounds = count > 1;
-        if (hasBounds) {
-            boolean first = true;
-            for (GeoPoint point : route) {
-                double x = offsetX(point.longitude - refLon) * METERS_PER_DEG_LON_EQUATOR * cosLat;
-                double y = (point.latitude - refLat) * METERS_PER_DEG_LAT;
-                if (first) {
-                    minX = maxX = x;
-                    minY = maxY = y;
-                    first = false;
-                } else {
-                    minX = Math.min(minX, x);
-                    maxX = Math.max(maxX, x);
-                    minY = Math.min(minY, y);
-                    maxY = Math.max(maxY, y);
-                }
-            }
-            minX = Math.min(minX, 0.0);
-            maxX = Math.max(maxX, 0.0);
-            minY = Math.min(minY, 0.0);
-            maxY = Math.max(maxY, 0.0);
-        }
-        float pixelsPerMeter;
-        double centerDx;
-        double centerDy;
-        if (hasBounds) {
-            double spanX = Math.max(1e-9, maxX - minX);
-            double spanY = Math.max(1e-9, maxY - minY);
-            double availableW = Math.max(1.0, getWidth() - dp(30) * 2.0);
-            double availableH = Math.max(1.0, getHeight() - dp(36) * 2.0);
-            double fit = Math.min(availableW / spanX, availableH / spanY);
-            pixelsPerMeter = (float) Math.min(fit, 1.8 * density);
-            centerDx = (minX + maxX) / 2.0;
-            centerDy = (minY + maxY) / 2.0;
-        } else {
-            pixelsPerMeter = 0.75f * density;
-            centerDx = 0.0;
-            centerDy = 0.0;
-        }
-        final float originX = (float) (getWidth() / 2.0 - centerDx * pixelsPerMeter);
-        final float originY = (float) (getHeight() / 2.0 + centerDy * pixelsPerMeter);
         float[] xs = new float[count];
         float[] ys = new float[count];
         routePath.reset();
         for (int i = 0; i < count; i++) {
             GeoPoint point = route.get(i);
-            double dx = offsetX(point.longitude - refLon) * METERS_PER_DEG_LON_EQUATOR * cosLat;
-            double dy = (point.latitude - refLat) * METERS_PER_DEG_LAT;
-            xs[i] = (float) (originX + dx * pixelsPerMeter);
-            ys[i] = (float) (originY - dy * pixelsPerMeter);
+            double[] screen = WebMercator.geoToScreen(centerLat, centerLon, zoom, tileSizePx, getWidth(), getHeight(),
+                    point.latitude, point.longitude);
+            xs[i] = (float) screen[0];
+            ys[i] = (float) screen[1];
             if (i == 0) {
                 routePath.moveTo(xs[i], ys[i]);
             } else {
@@ -304,10 +464,10 @@ public final class TrajectoryMapView extends View {
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeCap(Paint.Cap.ROUND);
         paint.setStrokeJoin(Paint.Join.ROUND);
-        paint.setStrokeWidth(dp(10));
-        paint.setColor(Ui.withAlpha(Ui.ACCENT, 34));
+        paint.setStrokeWidth(dp(8));
+        paint.setColor(0xCC06111E);
         canvas.drawPath(routePath, paint);
-        paint.setStrokeWidth(dp(2.4f));
+        paint.setStrokeWidth(dp(4));
         paint.setColor(Ui.ACCENT);
         canvas.drawPath(routePath, paint);
         paint.setStrokeCap(Paint.Cap.BUTT);
@@ -315,13 +475,17 @@ public final class TrajectoryMapView extends View {
         for (int i = 0; i < count; i++) {
             float x = xs[i];
             float y = ys[i];
+            if (x < -dp(30) || y < -dp(30) || x > getWidth() + dp(30) || y > getHeight() + dp(30)) {
+                continue;
+            }
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(i == 0 ? Ui.ACCENT : 0xFF102A3C);
-            canvas.drawCircle(x, y, dp(8.5f), paint);
+            paint.setColor(i == 0 ? Ui.ACCENT : 0xFF0B2238);
+            canvas.drawCircle(x, y, dp(9), paint);
             paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(dp(1.5f));
+            paint.setStrokeWidth(dp(1.7f));
             paint.setColor(i == 0 ? 0xFFE6FFFA : Ui.ACCENT);
-            canvas.drawCircle(x, y, dp(8.5f), paint);
+            canvas.drawCircle(x, y, dp(9), paint);
+            textPaint.setTextAlign(Paint.Align.CENTER);
             textPaint.setTypeface(Ui.BOLD);
             textPaint.setTextSize(sp(9.2f));
             textPaint.setColor(i == 0 ? Ui.ACCENT_INK : Ui.ACCENT);
@@ -337,42 +501,42 @@ public final class TrajectoryMapView extends View {
             for (int i = 0; i < 2; i++) {
                 float phase = ((now % 1800L) / 1800f + i * 0.5f) % 1f;
                 float pulseRadius = dp(11 + phase * 27);
-                int alpha = (int) (80 * (1f - phase));
+                int alpha = (int) (95 * (1f - phase));
                 paint.setStyle(Paint.Style.FILL);
                 paint.setColor(Ui.withAlpha(Ui.ACCENT, alpha));
                 canvas.drawCircle(x, y, pulseRadius, paint);
             }
         }
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(Ui.withAlpha(Ui.ACCENT, 48));
-        canvas.drawCircle(x, y, dp(17), paint);
+        paint.setColor(0x6606111E);
+        canvas.drawCircle(x, y + dp(1), dp(14), paint);
 
         boolean heading = routeMode && speedMps > 0.05;
         if (heading) {
             canvas.save();
             canvas.rotate((float) bearingDegrees, x, y);
             headingPath.reset();
-            headingPath.moveTo(x, y - dp(21));
-            headingPath.lineTo(x + dp(7.2f), y - dp(7));
-            headingPath.lineTo(x - dp(7.2f), y - dp(7));
+            headingPath.moveTo(x, y - dp(22));
+            headingPath.lineTo(x + dp(7.6f), y - dp(7));
+            headingPath.lineTo(x - dp(7.6f), y - dp(7));
             headingPath.close();
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(0xFFE6FFFA);
+            paint.setColor(0xFFFFF7D6);
             canvas.drawPath(headingPath, paint);
             canvas.restore();
         }
 
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(Ui.ACCENT);
-        canvas.drawCircle(x, y, dp(10), paint);
+        paint.setColor(0xFFFF7A59);
+        canvas.drawCircle(x, y, dp(10.5f), paint);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(dp(2));
-        paint.setColor(0xFFE9FFFB);
-        canvas.drawCircle(x, y, dp(11.5f), paint);
+        paint.setColor(0xFFFFFFFF);
+        canvas.drawCircle(x, y, dp(11.8f), paint);
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(0xFF063C38);
-        canvas.drawCircle(x, y, dp(4.2f), paint);
-        paint.setColor(0xFFE9FFFB);
+        paint.setColor(0xFF5A1D10);
+        canvas.drawCircle(x, y, dp(4.3f), paint);
+        paint.setColor(0xFFFFF0E8);
         canvas.drawCircle(x, y, dp(2f), paint);
     }
 
@@ -380,14 +544,12 @@ public final class TrajectoryMapView extends View {
         float cx = w - dp(26);
         float cy = dp(26);
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(0x99101F33);
+        paint.setColor(0xDD0A1929);
         canvas.drawCircle(cx, cy, dp(14), paint);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(dp(1));
-        paint.setColor(Ui.withAlpha(Ui.ACCENT, 110));
+        paint.setColor(Ui.withAlpha(Ui.ACCENT, 150));
         canvas.drawCircle(cx, cy, dp(14), paint);
-
-        // North-pointing arrow.
         headingPath.reset();
         headingPath.moveTo(cx, cy - dp(9));
         headingPath.lineTo(cx + dp(4), cy - dp(1));
@@ -396,6 +558,7 @@ public final class TrajectoryMapView extends View {
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(Ui.ACCENT);
         canvas.drawPath(headingPath, paint);
+        textPaint.setTextAlign(Paint.Align.CENTER);
         textPaint.setTypeface(Ui.BOLD);
         textPaint.setTextSize(sp(7.5f));
         textPaint.setColor(0xFFD7FFF9);
@@ -403,40 +566,74 @@ public final class TrajectoryMapView extends View {
         canvas.drawText("N", cx, cy + dp(8) - (metrics.ascent + metrics.descent) / 2f + dp(1), textPaint);
     }
 
-    private void drawBadge(Canvas canvas) {
-        String badge = "离线坐标画布";
+    private void drawHintBadge(Canvas canvas) {
+        drawPill(canvas, "轻触地图选点", dp(12), dp(12), 0xDD081726, Ui.withAlpha(Ui.ACCENT, 110), 0xFFD5F8F1);
+    }
+
+    private void drawTileStatus(Canvas canvas, float w, float h) {
+        String message = hadTileFailure ? "底图暂不可用 · 仍可轻触选点" : "正在加载地图底图…";
+        int border = hadTileFailure ? Ui.withAlpha(Ui.AMBER, 150) : Ui.withAlpha(Ui.BLUE, 150);
+        int textColor = hadTileFailure ? 0xFFFFE2A0 : 0xFFD7ECFF;
         textPaint.setTypeface(Ui.MEDIUM);
-        textPaint.setTextSize(sp(10f));
-        float textWidth = textPaint.measureText(badge);
-        float height = dp(23);
-        float left = dp(12);
-        float top = dp(12);
-        float right = left + textWidth + dp(20);
-        rect.set(left, top, right, top + height);
+        textPaint.setTextSize(sp(11.5f));
+        Paint.FontMetrics metrics = textPaint.getFontMetrics();
+        float textWidth = textPaint.measureText(message);
+        float width = textWidth + dp(28);
+        float height = dp(34);
+        float left = (w - width) / 2f;
+        float top = h / 2f - height / 2f;
+        rect.set(left, top, left + width, top + height);
         paint.setStyle(Paint.Style.FILL);
-        paint.setColor(0xBB091626);
+        paint.setColor(0xEE081726);
+        canvas.drawRoundRect(rect, dp(17), dp(17), paint);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(dp(1));
+        paint.setColor(border);
+        canvas.drawRoundRect(rect, dp(17), dp(17), paint);
+        textPaint.setColor(textColor);
+        textPaint.setTextAlign(Paint.Align.CENTER);
+        titleBaseline(canvas, message, w / 2f, top + height / 2f, metrics);
+    }
+
+    private void drawPill(Canvas canvas, String label, float left, float top, int fill, int border, int textColor) {
+        textPaint.setTypeface(Ui.MEDIUM);
+        textPaint.setTextSize(sp(10.5f));
+        float textWidth = textPaint.measureText(label);
+        float height = dp(23);
+        rect.set(left, top, left + textWidth + dp(20), top + height);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(fill);
         canvas.drawRoundRect(rect, dp(11.5f), dp(11.5f), paint);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(dp(1));
-        paint.setColor(Ui.withAlpha(Ui.ACCENT, 70));
+        paint.setColor(border);
         canvas.drawRoundRect(rect, dp(11.5f), dp(11.5f), paint);
-        textPaint.setTextAlign(Paint.Align.LEFT);
-        textPaint.setColor(0xFFB6F3EA);
         Paint.FontMetrics metrics = textPaint.getFontMetrics();
+        textPaint.setColor(textColor);
+        textPaint.setTextAlign(Paint.Align.LEFT);
         float baseline = top + height / 2f - (metrics.ascent + metrics.descent) / 2f;
-        canvas.drawText(badge, left + dp(10), baseline, textPaint);
+        canvas.drawText(label, left + dp(10), baseline, textPaint);
         textPaint.setTextAlign(Paint.Align.CENTER);
     }
 
-    private void drawScaleBar(Canvas canvas, float h, float pixelsPerMeter) {
+    private void titleBaseline(Canvas canvas, String text, float centerX, float centerY, Paint.FontMetrics metrics) {
+        float baseline = centerY - (metrics.ascent + metrics.descent) / 2f;
+        canvas.drawText(text, centerX, baseline, textPaint);
+    }
+
+    private void drawScaleBar(Canvas canvas, float h, double pixelsPerMeter) {
         double desiredMeters = (92.0 * density) / pixelsPerMeter;
         double barMeters = niceStep(desiredMeters, false);
         float barPx = (float) Math.max(dp(8), barMeters * pixelsPerMeter);
         float x = dp(17);
         float y = h - dp(20);
+        paint.setStyle(Paint.Style.FILL);
+        rect.set(x - dp(7), y - dp(21), x + Math.max(barPx, dp(74)) + dp(7), y + dp(8));
+        paint.setColor(0x99081524);
+        canvas.drawRoundRect(rect, dp(8), dp(8), paint);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(dp(1.5f));
-        paint.setColor(0xFFC2D3E6);
+        paint.setColor(0xFFF0F6FC);
         paint.setStrokeCap(Paint.Cap.SQUARE);
         canvas.drawLine(x, y, x + barPx, y, paint);
         canvas.drawLine(x, y - dp(4), x, y + dp(1), paint);
@@ -445,14 +642,8 @@ public final class TrajectoryMapView extends View {
         textPaint.setTextAlign(Paint.Align.LEFT);
         textPaint.setTypeface(Ui.MEDIUM);
         textPaint.setTextSize(sp(10.5f));
-        textPaint.setColor(0xFFD5E2F1);
+        textPaint.setColor(0xFFF2F8FF);
         canvas.drawText(formatDistance(barMeters), x, y - dp(8), textPaint);
-        textPaint.setTextAlign(Paint.Align.CENTER);
-        // Small scale caption on the right adds context without hiding the grid.
-        textPaint.setTextAlign(Paint.Align.RIGHT);
-        textPaint.setTypeface(Ui.REGULAR);
-        textPaint.setColor(0x99C2D3E6);
-        canvas.drawText("比例尺", getWidth() - dp(14), y + dp(2), textPaint);
         textPaint.setTextAlign(Paint.Align.CENTER);
     }
 

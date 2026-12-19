@@ -1,0 +1,115 @@
+package com.huai.mocklab;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
+import org.robolectric.annotation.Config;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+@RunWith(RobolectricTestRunner.class)
+@Config(sdk = 34)
+public class FavoriteStoreTest {
+    @Test
+    public void savedPlacesRoundTripInOrderAndSurviveNewStoreInstance() {
+        Context context = RuntimeEnvironment.getApplication();
+        FavoriteStore store = new FavoriteStore(context);
+        assertTrue(store.load().isEmpty());
+
+        List<FavoritePlace> input = Arrays.asList(
+                new FavoritePlace("  家  ", 39.908722, 116.397499),
+                new FavoritePlace("公司", 31.230416, 121.473701),
+                new FavoritePlace("测试点 A", -33.8688, 151.2093));
+        store.save(input);
+
+        List<FavoritePlace> loaded = new FavoriteStore(context).load();
+        assertEquals(3, loaded.size());
+        assertEquals("家", loaded.get(0).name);
+        assertEquals(39.908722, loaded.get(0).latitude, 0.0);
+        assertEquals(116.397499, loaded.get(0).longitude, 0.0);
+        assertEquals("公司", loaded.get(1).name);
+        assertEquals(121.473701, loaded.get(1).longitude, 0.0);
+        assertEquals("测试点 A", loaded.get(2).name);
+        assertEquals(-33.8688, loaded.get(2).latitude, 0.0);
+    }
+
+    @Test
+    public void savingReplacesPreviousListAndCanClear() {
+        Context context = RuntimeEnvironment.getApplication();
+        FavoriteStore store = new FavoriteStore(context);
+        store.save(Arrays.asList(
+                new FavoritePlace("旧地点一", 1.0, 2.0),
+                new FavoritePlace("旧地点二", 3.0, 4.0)));
+        store.save(Collections.singletonList(new FavoritePlace("仅保留", 5.0, 6.0)));
+        List<FavoritePlace> loaded = store.load();
+        assertEquals(1, loaded.size());
+        assertEquals("仅保留", loaded.get(0).name);
+        store.save(Collections.emptyList());
+        assertTrue(store.load().isEmpty());
+    }
+
+    @Test
+    public void favoriteModelValidatesAndTrimsInput() {
+        FavoritePlace place = new FavoritePlace("  测试点 A  ", 30.0, 120.0);
+        assertEquals("测试点 A", place.name);
+        assertEquals(30.0, place.point().latitude, 0.0);
+        assertThrows(IllegalArgumentException.class, () -> new FavoritePlace(null, 0.0, 0.0));
+        assertThrows(IllegalArgumentException.class, () -> new FavoritePlace("   ", 0.0, 0.0));
+        assertThrows(IllegalArgumentException.class, () -> new FavoritePlace("1234567890123456789012345678901", 0.0, 0.0));
+        assertThrows(IllegalArgumentException.class, () -> new FavoritePlace("超范围纬度", 91.0, 0.0));
+        assertThrows(IllegalArgumentException.class, () -> new FavoritePlace("超范围经度", 0.0, -181.0));
+        assertThrows(IllegalArgumentException.class, () -> new FavoritePlace("非数值", Double.NaN, 0.0));
+    }
+
+    @Test
+    public void corruptOrMissingEntriesAreSkipped() {
+        Context context = RuntimeEnvironment.getApplication();
+        SharedPreferences preferences = context.getSharedPreferences("mocklab_favorites_v1", Context.MODE_PRIVATE);
+        preferences.edit().clear()
+                .putInt("count", 4)
+                .putString("name_0", "有效地点")
+                .putString("lat_0", "39.9")
+                .putString("lon_0", "116.4")
+                .putString("name_1", "损坏纬度")
+                .putString("lat_1", "not-a-number")
+                .putString("lon_1", "116.4")
+                .putString("name_2", "缺失经度")
+                .putString("lat_2", "39.9")
+                .putString("name_3", "超界坐标")
+                .putString("lat_3", "95.0")
+                .putString("lon_3", "116.4")
+                .commit();
+        List<FavoritePlace> loaded = new FavoriteStore(context).load();
+        assertEquals(1, loaded.size());
+        assertEquals("有效地点", loaded.get(0).name);
+
+        preferences.edit().clear().putInt("count", -7).commit();
+        assertTrue(new FavoriteStore(context).load().isEmpty());
+    }
+
+    @Test
+    public void storeCapsAtMaximumFiftyPlaces() {
+        Context context = RuntimeEnvironment.getApplication();
+        FavoriteStore store = new FavoriteStore(context);
+        List<FavoritePlace> many = new ArrayList<>();
+        for (int i = 0; i < FavoriteStore.MAX_FAVORITES + 7; i++) {
+            many.add(new FavoritePlace("地点 " + i, 20.0 + i * 0.001, 110.0 + i * 0.001));
+        }
+        store.save(many);
+        List<FavoritePlace> loaded = store.load();
+        assertEquals(FavoriteStore.MAX_FAVORITES, loaded.size());
+        assertEquals("地点 0", loaded.get(0).name);
+        assertEquals("地点 49", loaded.get(49).name);
+    }
+}

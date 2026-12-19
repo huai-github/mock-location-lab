@@ -2,21 +2,25 @@ package com.huai.mocklab;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.text.Editable;
+import android.text.InputFilter;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -71,6 +75,8 @@ public final class MainActivity extends Activity {
     };
 
     private SharedPreferences prefs;
+    private FavoriteStore favoriteStore;
+    private final List<FavoritePlace> favorites = new ArrayList<>();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
 
     private boolean routeMode = false;
@@ -94,6 +100,8 @@ public final class MainActivity extends Activity {
     private TextView lonValue;
     private TrajectoryMapView mapView;
     private ProgressBar routeProgress;
+    private LinearLayout favoritesBox;
+    private TextView favoriteCount;
     private TextView readinessTag;
     private CheckRow permissionRow;
     private CheckRow mockRow;
@@ -169,6 +177,8 @@ public final class MainActivity extends Activity {
         getWindow().setStatusBarColor(Ui.BG);
         getWindow().setNavigationBarColor(Ui.BG);
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
+        favoriteStore = new FavoriteStore(this);
+        favorites.addAll(favoriteStore.load());
         buildUi();
         loadDraft();
         applyDraftToInputs();
@@ -178,6 +188,11 @@ public final class MainActivity extends Activity {
         styleLoopToggle();
         updateRouteSummary();
         updateReadinessUi();
+        if (routeMode && draftRoute.size() > 1) {
+            mapView.fitRoute(draftRoute);
+        } else {
+            mapView.focusOn(new GeoPoint(draftLat, draftLon), 15f);
+        }
     }
 
     @Override
@@ -228,6 +243,9 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT), 0, dp(18), 0, 0));
         LinearLayout mapCard = buildMapCard();
         content.addView(mapCard, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT), 0, dp(14), 0, 0));
+        LinearLayout favoritesCard = buildFavoritesCard();
+        content.addView(favoritesCard, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT), 0, dp(14), 0, 0));
         LinearLayout controlCard = buildControlCard();
         content.addView(controlCard, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
@@ -310,7 +328,7 @@ public final class MainActivity extends Activity {
     private LinearLayout buildMapCard() {
         LinearLayout card = surfaceCard();
         LinearLayout header = Ui.horizontal(this);
-        TextView title = Ui.text(this, "实时位置", 16f, Ui.TEXT, Ui.MEDIUM);
+        TextView title = Ui.text(this, "地图选点", 16f, Ui.TEXT, Ui.MEDIUM);
         statusPill = Ui.text(this, "● 待机", 12f, Ui.MUTED, Ui.MEDIUM);
         statusPill.setGravity(Gravity.CENTER);
         statusPill.setPadding(dp(12), dp(6), dp(12), dp(6));
@@ -319,8 +337,42 @@ public final class MainActivity extends Activity {
         header.addView(statusPill);
         card.addView(header, Ui.fillWrap());
 
+        FrameLayout mapFrame = new FrameLayout(this);
         mapView = new TrajectoryMapView(this);
-        card.addView(mapView, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(228)), 0, dp(14), 0, 0));
+        mapView.setOnPointSelectedListener(this::onMapPointSelected);
+        mapFrame.addView(mapView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        LinearLayout zoomBox = Ui.vertical(this);
+        TextView zoomIn = makeMapControl("＋", 19f, Ui.TEXT, "放大地图");
+        zoomIn.setOnClickListener(v -> mapView.zoomIn());
+        TextView zoomOut = makeMapControl("－", 19f, Ui.TEXT, "缩小地图");
+        zoomOut.setOnClickListener(v -> mapView.zoomOut());
+        TextView recenter = makeMapControl("定位", 11.5f, Ui.ACCENT, "回到当前选点");
+        recenter.setOnClickListener(v -> recenterMap());
+        zoomBox.addView(zoomIn, Ui.lp(dp(42), dp(42)));
+        zoomBox.addView(zoomOut, Ui.withMargins(Ui.lp(dp(42), dp(42)), 0, dp(5), 0, 0));
+        zoomBox.addView(recenter, Ui.withMargins(Ui.lp(dp(42), dp(42)), 0, dp(5), 0, 0));
+        FrameLayout.LayoutParams zoomParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP | Gravity.END);
+        zoomParams.setMargins(0, dp(54), dp(10), 0);
+        mapFrame.addView(zoomBox, zoomParams);
+
+        TextView attribution = Ui.clickableText(this, "© OpenStreetMap 贡献者", 9.5f,
+                0xFFE8F1FA, Ui.REGULAR, Gravity.CENTER);
+        attribution.setPadding(dp(7), dp(4), dp(7), dp(4));
+        attribution.setBackground(Ui.rounded(this, 0xCC081726, 8));
+        attribution.setContentDescription("OpenStreetMap 版权说明");
+        attribution.setOnClickListener(v -> openOsmCopyright());
+        FrameLayout.LayoutParams attributionParams = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.END);
+        attributionParams.setMargins(0, 0, dp(8), dp(8));
+        mapFrame.addView(attribution, attributionParams);
+
+        card.addView(mapFrame, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(306)),
+                0, dp(14), 0, 0));
 
         LinearLayout coordinates = Ui.horizontal(this);
         coordinates.setGravity(Gravity.TOP);
@@ -356,6 +408,271 @@ public final class MainActivity extends Activity {
         card.addView(routeProgress, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)),
                 0, dp(11), 0, 0));
         return card;
+    }
+
+    private TextView makeMapControl(String label, float sizeSp, int color, String description) {
+        TextView button = Ui.clickableText(this, label, sizeSp, color, Ui.MEDIUM, Gravity.CENTER);
+        button.setBackground(Ui.stroked(this, 0xE60B1D30, Ui.withAlpha(Ui.TEXT, 80), 11, 1));
+        button.setElevation(dp(2));
+        button.setContentDescription(description);
+        return button;
+    }
+
+    private LinearLayout buildFavoritesCard() {
+        LinearLayout card = surfaceCard();
+        card.setPadding(dp(18), dp(16), dp(18), dp(16));
+        LinearLayout header = Ui.horizontal(this);
+        TextView title = Ui.text(this, "常用地点", 16f, Ui.TEXT, Ui.MEDIUM);
+        favoriteCount = Ui.text(this, "0 / 50", 11f, Ui.MUTED, Ui.MONO);
+        TextView saveButton = Ui.clickableText(this, "＋ 保存当前点", 12f, Ui.ACCENT, Ui.MEDIUM, Gravity.CENTER);
+        saveButton.setPadding(dp(11), dp(8), dp(11), dp(8));
+        saveButton.setBackground(Ui.stroked(this, 0xFF0F3238, Ui.withAlpha(Ui.ACCENT, 130), 14, 1));
+        saveButton.setOnClickListener(v -> showSaveFavoriteDialog());
+        header.addView(title);
+        header.addView(favoriteCount, Ui.withMargins(Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                dp(8), 0, dp(4), 0));
+        header.addView(saveButton);
+        card.addView(header, Ui.fillWrap());
+        favoritesBox = Ui.vertical(this);
+        card.addView(favoritesBox, Ui.withMargins(Ui.fillWrap(), 0, dp(13), 0, 0));
+        renderFavorites();
+        return card;
+    }
+
+    private void renderFavorites() {
+        if (favoritesBox == null) {
+            return;
+        }
+        favoritesBox.removeAllViews();
+        favoriteCount.setText(String.format(Locale.US, "%d / %d", favorites.size(), FavoriteStore.MAX_FAVORITES));
+        if (favorites.isEmpty()) {
+            TextView empty = Ui.text(this, "还没有保存的地点。\n在地图上点选或输入经纬度后，点击右上角“保存当前点”。",
+                    12f, Ui.DIM, Ui.REGULAR);
+            favoritesBox.addView(empty, Ui.fillWrap());
+            return;
+        }
+        for (int i = 0; i < favorites.size(); i++) {
+            final int index = i;
+            FavoritePlace place = favorites.get(i);
+            LinearLayout row = Ui.vertical(this);
+            row.setBackground(Ui.stroked(this, Ui.SURFACE_ALT, 0xFF22384F, 12, 1));
+            row.setPadding(dp(10), dp(8), dp(7), dp(9));
+            LinearLayout top = Ui.horizontal(this);
+            TextView star = Ui.text(this, "★", 13f, Ui.AMBER, Ui.REGULAR);
+            star.setGravity(Gravity.CENTER);
+            top.addView(star, Ui.lp(dp(24), dp(24)));
+            TextView name = Ui.text(this, place.name, 13.5f, Ui.TEXT, Ui.MEDIUM);
+            top.addView(name, Ui.withMargins(Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                    dp(6), 0, dp(4), 0));
+            TextView use = Ui.clickableText(this, "选用", 11.5f, Ui.ACCENT, Ui.MEDIUM, Gravity.CENTER);
+            use.setPadding(dp(9), dp(6), dp(9), dp(6));
+            use.setBackground(Ui.rounded(this, 0xFF103332, 9));
+            use.setOnClickListener(v -> useFavorite(index));
+            TextView delete = Ui.clickableText(this, "删除", 11.5f, Ui.DANGER, Ui.MEDIUM, Gravity.CENTER);
+            delete.setPadding(dp(8), dp(6), dp(8), dp(6));
+            delete.setOnClickListener(v -> deleteFavorite(index));
+            top.addView(use);
+            top.addView(delete, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT), dp(3), 0, 0, 0));
+            row.addView(top, Ui.fillWrap());
+            TextView coordinates = Ui.text(this, String.format(Locale.US, "%.6f, %.6f",
+                    place.latitude, place.longitude), 11f, Ui.MUTED, Ui.MONO);
+            row.addView(coordinates, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT), dp(30), dp(3), 0, 0));
+            favoritesBox.addView(row, Ui.withMargins(Ui.fillWrap(), 0, 0, 0, dp(7)));
+        }
+    }
+
+    private void showSaveFavoriteDialog() {
+        final GeoPoint point;
+        SessionState state = MockLocationService.getState();
+        if (state.active) {
+            point = new GeoPoint(state.latitude, state.longitude);
+        } else {
+            point = readTypedGeoPoint();
+            if (point == null) {
+                return;
+            }
+        }
+        final double saveLat = point.latitude;
+        final double saveLon = point.longitude;
+
+        EditText nameInput = new EditText(this);
+        nameInput.setSingleLine(true);
+        nameInput.setHint("例如：家、公司、测试点 A");
+        nameInput.setFilters(new InputFilter[]{new InputFilter.LengthFilter(FavoritePlace.MAX_NAME_LENGTH)});
+        nameInput.setTextColor(Ui.TEXT);
+        nameInput.setHintTextColor(Ui.DIM);
+        nameInput.setTextSize(15f);
+        nameInput.setTypeface(Ui.MEDIUM);
+        nameInput.setPadding(dp(14), dp(12), dp(14), dp(12));
+        nameInput.setBackground(Ui.stroked(this, Ui.FIELD, Ui.withAlpha(Ui.ACCENT, 150), 12, 1));
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("保存常用地点")
+                .setMessage(String.format(Locale.US, "坐标 %.6f, %.6f", saveLat, saveLon))
+                .setView(nameInput)
+                .setPositiveButton("保存", null)
+                .setNegativeButton("取消", null)
+                .create();
+        dialog.setOnShowListener(unused -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> {
+                    String name = nameInput.getText().toString().trim();
+                    if (name.isEmpty()) {
+                        nameInput.setError("请输入地点名称");
+                        return;
+                    }
+                    FavoritePlace replacement;
+                    try {
+                        replacement = new FavoritePlace(name, saveLat, saveLon);
+                    } catch (IllegalArgumentException e) {
+                        nameInput.setError(e.getMessage());
+                        return;
+                    }
+                    int existing = -1;
+                    for (int i = 0; i < favorites.size(); i++) {
+                        if (favorites.get(i).name.equalsIgnoreCase(replacement.name)) {
+                            existing = i;
+                            break;
+                        }
+                    }
+                    if (existing >= 0) {
+                        favorites.set(existing, replacement);
+                        favoriteStore.save(favorites);
+                        renderFavorites();
+                        dialog.dismiss();
+                        toast("已更新地点“" + replacement.name + "”的坐标", Toast.LENGTH_SHORT);
+                        return;
+                    }
+                    if (favorites.size() >= FavoriteStore.MAX_FAVORITES) {
+                        dialog.dismiss();
+                        toast("最多保存 " + FavoriteStore.MAX_FAVORITES + " 个常用地点，请先删除不再使用的地点",
+                                Toast.LENGTH_LONG);
+                        return;
+                    }
+                    favorites.add(replacement);
+                    favoriteStore.save(favorites);
+                    renderFavorites();
+                    dialog.dismiss();
+                    toast("已保存地点“" + replacement.name + "”", Toast.LENGTH_SHORT);
+                }));
+        dialog.show();
+        nameInput.requestFocus();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+        }
+    }
+
+    private void useFavorite(int index) {
+        if (index < 0 || index >= favorites.size()) {
+            return;
+        }
+        FavoritePlace place = favorites.get(index);
+        draftLat = place.latitude;
+        draftLon = place.longitude;
+        syncingFields = true;
+        latInput.setText(String.format(Locale.US, "%.6f", draftLat));
+        lonInput.setText(String.format(Locale.US, "%.6f", draftLon));
+        syncingFields = false;
+        latInput.setError(null);
+        lonInput.setError(null);
+        if (MockLocationService.getState().active) {
+            toast("已填入“" + place.name + "”，点击底部“更新”后生效", Toast.LENGTH_SHORT);
+            return;
+        }
+        refreshPreview();
+        mapView.focusOn(place.point(), Math.max(mapView.getZoom(), 15f));
+        toast(routeMode ? "已填入“" + place.name + "”，可添加为途经点" : "已选用地点“" + place.name + "”",
+                Toast.LENGTH_SHORT);
+    }
+
+    private void deleteFavorite(int index) {
+        if (index < 0 || index >= favorites.size()) {
+            return;
+        }
+        FavoritePlace removed = favorites.remove(index);
+        favoriteStore.save(favorites);
+        renderFavorites();
+        toast("已删除地点“" + removed.name + "”", Toast.LENGTH_SHORT);
+    }
+
+    private void onMapPointSelected(GeoPoint point) {
+        draftLat = point.latitude;
+        draftLon = point.longitude;
+        syncingFields = true;
+        latInput.setText(String.format(Locale.US, "%.6f", draftLat));
+        lonInput.setText(String.format(Locale.US, "%.6f", draftLon));
+        syncingFields = false;
+        latInput.setError(null);
+        lonInput.setError(null);
+        if (MockLocationService.getState().active) {
+            toast("已记录地图选点，点击底部“更新”后生效", Toast.LENGTH_SHORT);
+            return;
+        }
+        refreshPreview();
+    }
+
+    private void applyTypedCoordinates() {
+        GeoPoint point = readTypedGeoPoint();
+        if (point == null) {
+            return;
+        }
+        draftLat = point.latitude;
+        draftLon = point.longitude;
+        if (MockLocationService.getState().active) {
+            toast("模拟运行中，点击底部“更新”后应用新坐标", Toast.LENGTH_SHORT);
+            return;
+        }
+        refreshPreview();
+        mapView.focusOn(point, Math.max(mapView.getZoom(), 15f));
+        toast(routeMode ? "已定位输入坐标，可添加为途经点" : "已定位到输入坐标", Toast.LENGTH_SHORT);
+    }
+
+    private GeoPoint readTypedGeoPoint() {
+        clearCoordinateErrors();
+        Double lat = parseLooseDouble(latInput.getText().toString());
+        if (lat == null || lat < -90.0 || lat > 90.0) {
+            latInput.setError("纬度需为 -90 到 90 之间的数值");
+            latInput.requestFocus();
+            toast("请检查纬度输入", Toast.LENGTH_SHORT);
+            return null;
+        }
+        Double lon = parseLooseDouble(lonInput.getText().toString());
+        if (lon == null || lon < -180.0 || lon > 180.0) {
+            lonInput.setError("经度需为 -180 到 180 之间的数值");
+            lonInput.requestFocus();
+            toast("请检查经度输入", Toast.LENGTH_SHORT);
+            return null;
+        }
+        return new GeoPoint(lat, lon);
+    }
+
+    private void clearCoordinateErrors() {
+        if (latInput != null) {
+            latInput.setError(null);
+        }
+        if (lonInput != null) {
+            lonInput.setError(null);
+        }
+    }
+
+    private void recenterMap() {
+        if (mapView == null) {
+            return;
+        }
+        SessionState state = MockLocationService.getState();
+        GeoPoint target = state.active
+                ? new GeoPoint(state.latitude, state.longitude)
+                : new GeoPoint(draftLat, draftLon);
+        mapView.focusOn(target, Math.max(mapView.getZoom(), 15f));
+    }
+
+    private void openOsmCopyright() {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.openstreetmap.org/copyright")));
+        } catch (ActivityNotFoundException | SecurityException e) {
+            toast("请访问 openstreetmap.org/copyright 查看地图版权说明", Toast.LENGTH_SHORT);
+        }
     }
 
     private LinearLayout buildControlCard() {
@@ -395,6 +712,13 @@ public final class MainActivity extends Activity {
         coordinateRow.addView(lonColumn, Ui.withMargins(Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
                 dp(12), 0, 0, 0));
         card.addView(coordinateRow, Ui.withMargins(Ui.fillWrap(), 0, dp(16), 0, 0));
+
+        TextView applyCoordinates = Ui.clickableText(this, "定位到输入坐标", 12.5f, Ui.ACCENT,
+                Ui.MEDIUM, Gravity.CENTER);
+        applyCoordinates.setPadding(dp(10), dp(11), dp(10), dp(11));
+        applyCoordinates.setBackground(Ui.stroked(this, 0xFF0F2C34, Ui.withAlpha(Ui.ACCENT, 110), 12, 1));
+        applyCoordinates.setOnClickListener(v -> applyTypedCoordinates());
+        card.addView(applyCoordinates, Ui.withMargins(Ui.fillWrap(), 0, dp(11), 0, 0));
 
         staticPanel = buildStaticPanel();
         routePanel = buildRoutePanel();
@@ -724,6 +1048,11 @@ public final class MainActivity extends Activity {
         latInput.setError(null);
         lonInput.setError(null);
         refreshPreview();
+        if (MockLocationService.getState().active) {
+            toast("已切换测试点，点击底部“更新”后生效", Toast.LENGTH_SHORT);
+        } else {
+            mapView.focusOn(new GeoPoint(draftLat, draftLon), Math.max(mapView.getZoom(), 15f));
+        }
     }
 
     private void setRouteMode(boolean route) {
@@ -738,8 +1067,8 @@ public final class MainActivity extends Activity {
         Ui.setVisible(staticPanel, !routeMode);
         Ui.setVisible(routePanel, routeMode);
         footnote.setText(routeMode
-                ? "路线按相邻途经点直线插值；开启循环时自动补上终点到起点的闭合段。"
-                : "定点模式持续推送同一坐标；系统会将测试位置标记为模拟位置。");
+                ? "可轻触地图或输入坐标后添加途经点；路线按相邻点直线插值，循环时自动闭合。"
+                : "可轻触地图、输入经纬度或选用常用地点；系统会将测试位置标记为模拟位置。");
     }
 
     private void styleTab(TextView tab, boolean selected) {
@@ -856,7 +1185,12 @@ public final class MainActivity extends Activity {
         renderWaypoints();
         updateRouteSummary();
         refreshPreview();
-        toast("已载入示例路线，可按“开始模拟定位”测试", Toast.LENGTH_SHORT);
+        if (MockLocationService.getState().active) {
+            toast("已载入示例路线，点击底部“更新”后开始播放", Toast.LENGTH_LONG);
+        } else {
+            mapView.fitRoute(draftRoute);
+            toast("已载入示例路线，可按“开始模拟定位”测试", Toast.LENGTH_SHORT);
+        }
     }
 
     private void renderWaypoints() {
@@ -967,6 +1301,7 @@ public final class MainActivity extends Activity {
     }
 
     private void renderActive(SessionState state) {
+        boolean newlyActive = !renderedActive;
         String key = controlKey(state);
         if (!renderedActive || !key.equals(lastControlKey)) {
             renderedActive = true;
@@ -993,6 +1328,13 @@ public final class MainActivity extends Activity {
         latValue.setText(formatCoordinate(state.latitude));
         lonValue.setText(formatCoordinate(state.longitude));
         GeoPoint live = new GeoPoint(state.latitude, state.longitude);
+        if (newlyActive) {
+            if (state.routeMode && state.route.size() > 1) {
+                mapView.fitRoute(state.route);
+            } else {
+                mapView.focusOn(live, Math.max(mapView.getZoom(), 15f));
+            }
+        }
         mapView.setData(state.routeMode ? state.route : Collections.emptyList(), live,
                 state.accuracyMeters, state.bearingDegrees, state.speedMps,
                 state.routeMode, state.loop, !state.paused && !state.completed);
@@ -1041,7 +1383,7 @@ public final class MainActivity extends Activity {
         statusPill.setBackground(Ui.rounded(this, fill, 16));
     }
 
-    /** Refreshes the offline canvas and readouts from draft inputs while idle. */
+    /** Refreshes map overlays and readouts from the draft inputs while idle. */
     private void refreshPreview() {
         if (mapView == null) {
             return;
@@ -1049,18 +1391,13 @@ public final class MainActivity extends Activity {
         if (MockLocationService.getState().active) {
             return;
         }
-        GeoPoint preview;
-        if (routeMode && !draftRoute.isEmpty()) {
-            preview = draftRoute.get(0);
-        } else {
-            preview = new GeoPoint(draftLat, draftLon);
-        }
+        GeoPoint preview = new GeoPoint(draftLat, draftLon);
         mapView.setData(routeMode ? draftRoute : Collections.emptyList(), preview,
                 draftAccuracy, 0.0, 0.0, routeMode, loop, false);
         latValue.setText(formatCoordinate(preview.latitude));
         lonValue.setText(formatCoordinate(preview.longitude));
-        String line1 = String.format(Locale.US, "预览 · 精度 ±%.1f m · 海拔 %.1f m", draftAccuracy, draftAltitude);
-        String line2 = String.format(Locale.US, "推送间隔 %d ms · 官方 Mock 接口", draftIntervalMs);
+        String line1 = String.format(Locale.US, "选点预览 · 精度 ±%.1f m · 海拔 %.1f m", draftAccuracy, draftAltitude);
+        String line2 = String.format(Locale.US, "点击地图或输入坐标选点 · 间隔 %d ms", draftIntervalMs);
         telemetry.setText(line1 + "\n" + line2);
         routeProgress.setVisibility(View.GONE);
     }
@@ -1118,6 +1455,11 @@ public final class MainActivity extends Activity {
         }
         persistDraft();
         lastShownError = null;
+        if (config.routeMode) {
+            mapView.fitRoute(config.points);
+        } else {
+            mapView.focusOn(new GeoPoint(config.latitude, config.longitude), Math.max(mapView.getZoom(), 15f));
+        }
         Intent intent = new Intent(this, MockLocationService.class).setAction(MockLocationService.ACTION_START);
         intent.putExtra(MockLocationService.EXTRA_LAT, config.latitude);
         intent.putExtra(MockLocationService.EXTRA_LON, config.longitude);

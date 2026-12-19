@@ -4,8 +4,10 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
+import android.app.AlertDialog;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.EditText;
 import android.widget.TextView;
 
 import org.junit.Test;
@@ -14,6 +16,9 @@ import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowAlertDialog;
+
+import java.util.List;
 
 /**
  * JVM smoke tests for the programmatic UI. Robolectric inflates the real
@@ -30,7 +35,10 @@ public class MainActivitySmokeTest {
 
         assertNotNull(findExact(decor, "虚拟定位测试台"));
         assertNotNull(findExact(decor, "运行前检查"));
-        assertNotNull(findExact(decor, "实时位置"));
+        assertNotNull(findExact(decor, "地图选点"));
+        assertNotNull(findExact(decor, "常用地点"));
+        assertNotNull(findExact(decor, "＋ 保存当前点"));
+        assertNotNull(findExact(decor, "定位到输入坐标"));
         assertNotNull(findExact(decor, "模拟设置"));
         assertNotNull(findExact(decor, "● 待机"));
 
@@ -51,6 +59,71 @@ public class MainActivitySmokeTest {
         assertNotNull(findExact(decor, "5"));
         assertNotNull(findExact(decor, "1000"));
         assertNotNull(findExact(decor, "5.0"));
+
+        controller.pause().stop().destroy();
+    }
+
+    @Test
+    public void typedCoordinatesCanBeSavedReusedUpdatedAndDeleted() {
+        ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup();
+        MainActivity activity = controller.get();
+        View decor = activity.getWindow().getDecorView();
+
+        EditText latField = (EditText) findExact(decor, "39.908722");
+        EditText lonField = (EditText) findExact(decor, "116.397499");
+        assertNotNull(latField);
+        assertNotNull(lonField);
+        latField.setText("31.230416");
+        lonField.setText("121.473701");
+
+        TextView save = findExact(decor, "＋ 保存当前点");
+        assertNotNull(save);
+        save.performClick();
+        AlertDialog dialog = ShadowAlertDialog.getLatestAlertDialog();
+        assertNotNull(dialog);
+        EditText nameInput = findFirstEditText(dialog.getWindow().getDecorView());
+        assertNotNull(nameInput);
+        nameInput.setText("  公司  ");
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+
+        assertNotNull(findExact(decor, "公司"));
+        assertNotNull(findExact(decor, "选用"));
+        assertNotNull(findExact(decor, "删除"));
+        List<FavoritePlace> saved = new FavoriteStore(activity).load();
+        assertEquals(1, saved.size());
+        assertEquals("公司", saved.get(0).name);
+        assertEquals(31.230416, saved.get(0).latitude, 1e-9);
+        assertEquals(121.473701, saved.get(0).longitude, 1e-9);
+
+        // Choosing a saved place fills the coordinate inputs.
+        latField.setText("0");
+        lonField.setText("0");
+        TextView use = findExact(decor, "选用");
+        assertNotNull(use);
+        use.performClick();
+        assertEquals("31.230416", ((EditText) findExact(decor, "31.230416")).getText().toString());
+        assertEquals("121.473701", ((EditText) findExact(decor, "121.473701")).getText().toString());
+
+        // Saving again with the same name updates coordinates instead of duplicating.
+        latField.setText("39.909000");
+        lonField.setText("116.398000");
+        save.performClick();
+        dialog = ShadowAlertDialog.getLatestAlertDialog();
+        assertNotNull(dialog);
+        nameInput = findFirstEditText(dialog.getWindow().getDecorView());
+        assertNotNull(nameInput);
+        nameInput.setText("公司");
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+        saved = new FavoriteStore(activity).load();
+        assertEquals(1, saved.size());
+        assertEquals(39.909000, saved.get(0).latitude, 1e-9);
+        assertEquals(116.398000, saved.get(0).longitude, 1e-9);
+
+        TextView delete = findExact(decor, "删除");
+        assertNotNull(delete);
+        delete.performClick();
+        assertTrue(new FavoriteStore(activity).load().isEmpty());
+        assertNotNull(findByFragment(decor, "还没有保存的地点"));
 
         controller.pause().stop().destroy();
     }
@@ -109,6 +182,22 @@ public class MainActivitySmokeTest {
             ViewGroup group = (ViewGroup) view;
             for (int i = 0; i < group.getChildCount(); i++) {
                 TextView found = findByFragment(group.getChildAt(i), fragment);
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static EditText findFirstEditText(View view) {
+        if (view instanceof EditText) {
+            return (EditText) view;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                EditText found = findFirstEditText(group.getChildAt(i));
                 if (found != null) {
                     return found;
                 }
