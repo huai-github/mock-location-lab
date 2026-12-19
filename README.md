@@ -114,11 +114,12 @@ app/src/main/java/com/huai/mocklab/
   Ui.java                       程序化 UI 的颜色、字体、圆角工具
 app/src/test/java/com/huai/mocklab/
   RouteSimulatorTest.java       JVM 单元测试（移动、完成、循环闭合、异常参数等）
+  MainActivitySmokeTest.java    Robolectric UI 冒烟测试（真实 Activity 生命周期）
 .github/workflows/android.yml   GitHub Actions 构建与测试
 ```
 
-运行时零第三方依赖，只使用 Android Framework 与 Java 17 标准库；单元测试使用 JUnit 4。
-UI 完全由代码构建，最小化 APK 体积和构建依赖。
+运行时零第三方依赖，只使用 Android Framework 与 Java 17 标准库；单元测试使用 JUnit 4，
+UI 冒烟测试使用 Robolectric（仅测试期依赖）。UI 完全由代码构建，最小化 APK 体积和构建依赖。
 
 ## 构建与测试
 
@@ -129,9 +130,11 @@ UI 完全由代码构建，最小化 APK 体积和构建依赖。
 gradle --no-daemon --stacktrace testDebugUnitTest assembleDebug
 ```
 
-APK 输出于 `app/build/outputs/apk/debug/app-debug.apk`，工作流同时上传测试报告和
-重命名的 APK 构件。本地构建需要 Android SDK Platform 34、Build-Tools 34.x 及 JDK 17。
+APK 输出于 `app/build/outputs/apk/debug/app-debug.apk`。工作流还会用 `apksigner`
+校验 APK v2 签名并用 `aapt2` 检查包名、SDK 版本和声明权限，然后上传测试报告与重命名的
+APK 构件。本地构建需要 Android SDK Platform 34、Build-Tools 34.x 及 JDK 17。
 
 单元测试覆盖：坐标合法性、Haversine 距离与方位角、匀速移动、中途插值、非循环到达
 终点、循环路线闭合段与多圈回绕、暂停等效的零时间推进、重复点跳过、退化路线、
-零速度和非法参数。
+零速度和非法参数。Robolectric 冒烟测试覆盖：真实 Activity 在 API 34 上创建/恢复并
+进入待机界面、默认值渲染、切换到路线页、载入示例路线、计算全程与清空路线。
