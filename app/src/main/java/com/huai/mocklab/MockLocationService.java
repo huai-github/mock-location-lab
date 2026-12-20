@@ -15,14 +15,12 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.SystemClock;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
 import java.util.Locale;
 
 /**
- * Foreground service that keeps an official mock-location session alive while
- * the user switches to the app under test. All callbacks run on the main thread.
+ * Foreground service that keeps an official point-mode mock-location session
+ * alive while the user switches to the app under test. All callbacks run on
+ * the main thread.
  */
 public final class MockLocationService extends Service {
     public static final String ACTION_START = "com.huai.mocklab.action.START";
@@ -35,11 +33,6 @@ public final class MockLocationService extends Service {
     public static final String EXTRA_ALTITUDE = "altitude";
     public static final String EXTRA_ACCURACY = "accuracy";
     public static final String EXTRA_INTERVAL_MS = "interval_ms";
-    public static final String EXTRA_ROUTE_MODE = "route_mode";
-    public static final String EXTRA_LOOP = "loop";
-    public static final String EXTRA_SPEED_MPS = "speed_mps";
-    public static final String EXTRA_ROUTE_LATS = "route_lats";
-    public static final String EXTRA_ROUTE_LONS = "route_lons";
 
     private static final String CHANNEL_ID = "mock_location_session";
     private static final int NOTIFICATION_ID = 4217;
@@ -59,16 +52,11 @@ public final class MockLocationService extends Service {
 
     private NotificationManager notificationManager;
     private MockLocationController controller;
-    private RouteSimulator simulator;
     private GeoPoint fixedPoint;
-    private List<GeoPoint> routePoints = Collections.emptyList();
     private boolean sessionActive;
     private boolean paused;
-    private boolean routeMode;
-    private boolean loop;
     private double altitudeMeters;
     private double accuracyMeters;
-    private double configuredSpeedMps;
     private int intervalMs;
     private long lastTickRealtime;
     private int tickCount;
@@ -121,7 +109,7 @@ public final class MockLocationService extends Service {
         tickCount = 0;
         snapshot = SessionState.idle();
         try {
-            startForegroundCompat(buildNotification("正在准备模拟位置…", "虚拟定位测试台", false, false));
+            startForegroundCompat(buildNotification("正在准备模拟位置…", "虚拟定位测试台", false));
         } catch (RuntimeException e) {
             fail("无法启动前台定位服务：" + readable(e));
             return;
@@ -132,14 +120,7 @@ public final class MockLocationService extends Service {
             double longitude = requireFinite(intent, EXTRA_LON, "经度");
             altitudeMeters = requireFinite(intent, EXTRA_ALTITUDE, "海拔");
             accuracyMeters = requireFinite(intent, EXTRA_ACCURACY, "定位精度");
-            configuredSpeedMps = intent.getDoubleExtra(EXTRA_SPEED_MPS, 0.0);
             intervalMs = intent.getIntExtra(EXTRA_INTERVAL_MS, 100);
-            routeMode = intent.getBooleanExtra(EXTRA_ROUTE_MODE, false);
-            loop = intent.getBooleanExtra(EXTRA_LOOP, false);
-
-            if (!Double.isFinite(configuredSpeedMps) || configuredSpeedMps < 0.0) {
-                throw new IllegalArgumentException("无效的移动速度");
-            }
             if (intervalMs < MIN_INTERVAL_MS || intervalMs > MAX_INTERVAL_MS) {
                 throw new IllegalArgumentException("刷新间隔超出范围");
             }
@@ -149,36 +130,7 @@ public final class MockLocationService extends Service {
             if (!(altitudeMeters >= -500.0) || !(altitudeMeters <= 12_000.0)) {
                 throw new IllegalArgumentException("无效的海拔高度");
             }
-
-            if (routeMode) {
-                double[] lats = intent.getDoubleArrayExtra(EXTRA_ROUTE_LATS);
-                double[] lons = intent.getDoubleArrayExtra(EXTRA_ROUTE_LONS);
-                if (lats == null || lons == null || lats.length != lons.length || lats.length < 2) {
-                    throw new IllegalArgumentException("路线至少需要两个有效途经点");
-                }
-                if (lats.length > 24) {
-                    throw new IllegalArgumentException("路线途经点过多");
-                }
-                List<GeoPoint> parsed = new ArrayList<>(lats.length);
-                for (int i = 0; i < lats.length; i++) {
-                    parsed.add(new GeoPoint(lats[i], lons[i]));
-                }
-                routePoints = Collections.unmodifiableList(parsed);
-                if (!(configuredSpeedMps > 0.0)) {
-                    throw new IllegalArgumentException("路线移动速度必须大于零");
-                }
-                simulator = new RouteSimulator(routePoints, configuredSpeedMps, loop);
-                if (simulator.totalMeters() <= 1e-6) {
-                    throw new IllegalArgumentException("路线总长度为 0，请添加不同的途经点");
-                }
-                fixedPoint = null;
-            } else {
-                fixedPoint = new GeoPoint(latitude, longitude);
-                routePoints = Collections.emptyList();
-                simulator = null;
-                configuredSpeedMps = 0.0;
-                loop = false;
-            }
+            fixedPoint = new GeoPoint(latitude, longitude);
 
             controller = new MockLocationController(this);
             controller.start();
@@ -201,19 +153,9 @@ public final class MockLocationService extends Service {
         if (!sessionActive || paused) {
             return;
         }
-        long now = SystemClock.elapsedRealtime();
-        double deltaSeconds = Math.max(0.0, (now - lastTickRealtime) / 1000.0);
-        deltaSeconds = Math.min(deltaSeconds, MAX_TICK_SECONDS);
-        lastTickRealtime = now;
-        if (simulator != null) {
-            simulator.advance(deltaSeconds);
-        }
+        lastTickRealtime = SystemClock.elapsedRealtime();
         publish();
         if (!sessionActive) {
-            return;
-        }
-        if (simulator != null && simulator.isCompleted()) {
-            updateNotification();
             return;
         }
         scheduleNextTick();
@@ -222,37 +164,20 @@ public final class MockLocationService extends Service {
     private void scheduleNextTick() {
         handler.removeCallbacks(ticker);
         if (sessionActive && !paused) {
+            // Point mode always reports the same coordinates, so only the
+            // requested refresh cadence matters (default 100 ms).
             handler.postDelayed(ticker, intervalMs);
         }
     }
 
     private void publish() {
-        GeoPoint point;
-        double speed;
-        double bearing;
-        double traveled;
-        double total;
-        boolean completed = false;
-        if (routeMode) {
-            RouteSimulator.Position pos = simulator.position();
-            point = new GeoPoint(pos.latitude, pos.longitude);
-            speed = pos.speedMps;
-            bearing = pos.bearingDegrees;
-            traveled = pos.traveledMeters;
-            total = pos.totalMeters;
-            completed = pos.completed;
-        } else {
-            point = fixedPoint;
-            speed = 0.0;
-            bearing = 0.0;
-            traveled = 0.0;
-            total = 0.0;
-        }
-        if (paused) {
-            speed = 0.0;
+        GeoPoint point = fixedPoint;
+        if (point == null) {
+            fail("模拟位置尚未初始化");
+            return;
         }
         try {
-            controller.push(point.latitude, point.longitude, altitudeMeters, accuracyMeters, speed, bearing);
+            controller.push(point.latitude, point.longitude, altitudeMeters, accuracyMeters, 0.0, 0.0);
         } catch (SecurityException e) {
             fail("系统拒绝推送模拟位置。请确认模拟位置应用设置和定位权限仍然有效。");
             return;
@@ -261,14 +186,13 @@ public final class MockLocationService extends Service {
             return;
         }
         tickCount++;
-        snapshot = new SessionState(true, paused, completed, routeMode, loop,
-                point.latitude, point.longitude, altitudeMeters, accuracyMeters,
-                speed, bearing, traveled, total, intervalMs, tickCount,
-                SystemClock.elapsedRealtime(), null, routeMode ? routePoints : Collections.emptyList());
+        snapshot = new SessionState(true, paused, point.latitude, point.longitude,
+                altitudeMeters, accuracyMeters, intervalMs, tickCount,
+                SystemClock.elapsedRealtime(), null);
     }
 
     private void handlePause() {
-        if (!sessionActive || paused || snapshot.completed) {
+        if (!sessionActive || paused) {
             return;
         }
         paused = true;
@@ -290,9 +214,7 @@ public final class MockLocationService extends Service {
             return;
         }
         updateNotification();
-        if (simulator == null || !simulator.isCompleted()) {
-            scheduleNextTick();
-        }
+        scheduleNextTick();
     }
 
     private void handleStop() {
@@ -318,9 +240,7 @@ public final class MockLocationService extends Service {
             controller.stop();
             controller = null;
         }
-        simulator = null;
         fixedPoint = null;
-        routePoints = Collections.emptyList();
     }
 
     private void fail(String message) {
@@ -348,21 +268,15 @@ public final class MockLocationService extends Service {
         if (paused) {
             title = "虚拟定位已暂停";
             text = "点击“继续”恢复推送模拟位置";
-        } else if (snapshot.completed) {
-            title = "路线模拟已完成";
-            text = "已到达终点 · 持续保持最终位置，直到停止会话";
-        } else if (routeMode) {
-            title = "虚拟定位测试运行中";
-            text = String.format(Locale.US, "路线 · 已行进 %.0f m / %.0f m", snapshot.traveledMeters, snapshot.totalMeters);
         } else {
             title = "虚拟定位测试运行中";
-            text = String.format(Locale.US, "定点 · %.6f, %.6f", snapshot.latitude, snapshot.longitude);
+            text = String.format(Locale.US, "定点 · %.6f, %.6f · %d ms", snapshot.latitude, snapshot.longitude,
+                    snapshot.intervalMs);
         }
-        notificationManager.notify(NOTIFICATION_ID,
-                buildNotification(title, text, paused, snapshot.completed));
+        notificationManager.notify(NOTIFICATION_ID, buildNotification(title, text, paused));
     }
 
-    private Notification buildNotification(String title, String text, boolean isPaused, boolean completed) {
+    private Notification buildNotification(String title, String text, boolean isPaused) {
         Intent openIntent = new Intent(this, MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         PendingIntent contentIntent = PendingIntent.getActivity(this, 0, openIntent,
@@ -379,16 +293,15 @@ public final class MockLocationService extends Service {
                 .setColor(0xFF2DD4BF)
                 .setCategory(Notification.CATEGORY_SERVICE);
 
-        if (!completed) {
-            Intent toggleIntent = new Intent(this, MockLocationService.class)
-                    .setAction(isPaused ? ACTION_RESUME : ACTION_PAUSE);
-            PendingIntent togglePending = PendingIntent.getService(this, isPaused ? 2 : 1, toggleIntent,
-                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-            Notification.Action toggleAction = new Notification.Action.Builder(
-                    Icon.createWithResource(this, android.R.drawable.ic_media_pause),
-                    isPaused ? "继续" : "暂停", togglePending).build();
-            builder.addAction(toggleAction);
-        }
+        Intent toggleIntent = new Intent(this, MockLocationService.class)
+                .setAction(isPaused ? ACTION_RESUME : ACTION_PAUSE);
+        PendingIntent togglePending = PendingIntent.getService(this, isPaused ? 2 : 1, toggleIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification.Action toggleAction = new Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_media_pause),
+                isPaused ? "继续" : "暂停", togglePending).build();
+        builder.addAction(toggleAction);
+
         Intent stopIntent = new Intent(this, MockLocationService.class).setAction(ACTION_STOP);
         PendingIntent stopPending = PendingIntent.getService(this, 3, stopIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);

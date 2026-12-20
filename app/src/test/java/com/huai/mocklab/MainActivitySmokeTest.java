@@ -2,13 +2,16 @@ package com.huai.mocklab;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import android.app.AlertDialog;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.MotionEvent;
 import android.widget.EditText;
 import android.widget.TextView;
 
@@ -46,6 +49,12 @@ public class MainActivitySmokeTest {
         assertNotNull(findExact(decor, "定位到输入坐标"));
         assertNotNull(findExact(decor, "模拟设置"));
         assertNotNull(findExact(decor, "● 待机"));
+        // Route playback has been removed completely, including its controls.
+        assertNull(findExact(decor, "路线轨迹"));
+        assertNull(findExact(decor, "定点定位"));
+        assertNull(findExact(decor, "＋ 添加途经点"));
+        assertNull(findExact(decor, "循环播放 · 开"));
+        assertNull(findExact(decor, "路线速度 (m/s)"));
 
         TextView start = findExact(decor, "开始模拟定位");
         assertNotNull(start);
@@ -65,13 +74,12 @@ public class MainActivitySmokeTest {
         assertTrue(update.getBackground() instanceof RippleDrawable);
         assertTrue(stop.getBackground() instanceof RippleDrawable);
 
-        // Defaults are rendered into the six editable fields.
+        // Defaults are rendered into the five editable fields.
         assertNotNull(findExact(decor, "39.908722"));
         assertNotNull(findExact(decor, "116.397499"));
         assertNotNull(findExact(decor, "50"));
         assertNotNull(findExact(decor, "5"));
         assertNotNull(findExact(decor, "100"));
-        assertNotNull(findExact(decor, "5.0"));
 
         controller.pause().stop().destroy();
     }
@@ -194,31 +202,35 @@ public class MainActivitySmokeTest {
     }
 
     @Test
-    public void routeTabAndSampleRouteWorkWithoutServices() {
+    public void mapTapSelectsImmediatelyOnPointerUp() {
         ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup();
         MainActivity activity = controller.get();
         View decor = activity.getWindow().getDecorView();
 
-        TextView routeTab = findExact(decor, "路线轨迹");
-        assertNotNull(routeTab);
-        routeTab.performClick();
+        PickerMapView map = findByType(decor, PickerMapView.class);
+        assertNotNull(map);
+        map.measure(View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.EXACTLY));
+        map.layout(0, 0, 600, 600);
+        GeoPoint expected = map.getViewCenter();
+        final GeoPoint[] picked = new GeoPoint[1];
+        map.setOnPointSelectedListener(point -> picked[0] = point);
 
-        TextView squareSample = findExact(decor, "示例 · 广场环线");
-        assertNotNull(squareSample);
-        squareSample.performClick();
-
-        TextView summary = findByFragment(decor, "4 个途经点 · 全程");
-        assertNotNull(summary);
-        assertTrue(summary.getText().toString().contains("循环"));
-        assertNotNull(findExact(decor, "循环播放 · 开"));
-        assertNotNull(findExact(decor, "示例 · 外滩沿江"));
-        // Loading the first sample changed the speed input to 5.0 m/s.
-        assertNotNull(findExact(decor, "5.0"));
-
-        TextView clear = findExact(decor, "清空路线");
-        assertNotNull(clear);
-        clear.performClick();
-        assertNotNull(findByFragment(decor, "尚未添加途经点"));
+        long downTime = SystemClock.uptimeMillis();
+        MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, 300f, 300f, 0);
+        MotionEvent up = MotionEvent.obtain(downTime, downTime + 35L, MotionEvent.ACTION_UP, 300f, 300f, 0);
+        try {
+            assertTrue(map.onTouchEvent(down));
+            assertNull("Selection must not wait for a long-press/double-tap timeout", picked[0]);
+            assertTrue(map.onTouchEvent(up));
+            // Reported directly from ACTION_UP without advancing the main looper.
+            assertNotNull("Selection should be delivered synchronously on pointer up", picked[0]);
+            assertEquals(expected.latitude, picked[0].latitude, 1e-7);
+            assertEquals(expected.longitude, picked[0].longitude, 1e-7);
+        } finally {
+            down.recycle();
+            up.recycle();
+        }
 
         controller.pause().stop().destroy();
     }
@@ -263,6 +275,22 @@ public class MainActivitySmokeTest {
             ViewGroup group = (ViewGroup) view;
             for (int i = 0; i < group.getChildCount(); i++) {
                 EditText found = findFirstEditText(group.getChildAt(i));
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static <T extends View> T findByType(View view, Class<T> type) {
+        if (type.isInstance(view)) {
+            return type.cast(view);
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                T found = findByType(group.getChildAt(i), type);
                 if (found != null) {
                     return found;
                 }

@@ -8,26 +8,24 @@ import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
 import android.graphics.Shader;
-import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.view.GestureDetector;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
 import java.util.Locale;
 
 /**
- * Interactive OpenStreetMap raster map with route and marker overlays.
+ * Interactive OpenStreetMap point picker.
  *
- * <p>Drag to pan, pinch or use the buttons to zoom, and tap to select a
- * coordinate. Tiles are cached locally. When tiles cannot be downloaded the
- * view falls back to a schematic grid and still allows coordinate picking.</p>
+ * <p>Tap selection is reported on {@code ACTION_UP} (via onSingleTapUp) with
+ * no double-tap timeout. The relatively expensive background/tile layer is
+ * rendered once into a cached bitmap and only rebuilt when the viewport, size
+ * or a tile changes. Moving the selection marker therefore redraws just a few
+ * lightweight vector overlays instead of re-decoding and rescaling every tile.</p>
  */
-public final class TrajectoryMapView extends View implements TileRepository.Callback {
+public final class PickerMapView extends View implements TileRepository.Callback {
     public interface OnPointSelectedListener {
         void onPointSelected(GeoPoint point);
     }
@@ -35,13 +33,13 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
     public static final float MIN_ZOOM = 3f;
     public static final float MAX_ZOOM = 19f;
     private static final int SOURCE_TILE_SIZE = 256;
+    private static final double EARTH_RADIUS_METERS = 6_371_008.8;
 
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint tilePaint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
     private final Paint textPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path clipPath = new Path();
-    private final Path routePath = new Path();
-    private final Path headingPath = new Path();
+    private final Path arrowPath = new Path();
     private final RectF rect = new RectF();
     private final float density;
     private final float scaledDensity;
@@ -53,23 +51,25 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
     private float zoom = 15f;
     private double centerLat = 39.908722;
     private double centerLon = 116.397499;
-    private List<GeoPoint> route = Collections.emptyList();
-    private List<GeoPoint> pendingFitRoute = null;
     private GeoPoint marker = new GeoPoint(39.908722, 116.397499);
     private double accuracyMeters = 5.0;
-    private double bearingDegrees = 0.0;
-    private double speedMps = 0.0;
-    private boolean routeMode = false;
-    private boolean loop = false;
-    private boolean animate = false;
-    private boolean hadTileFailure = false;
     private OnPointSelectedListener pointSelectedListener;
 
-    public TrajectoryMapView(Context context) {
+    // Cached tile/background layer. Overlays (marker, accuracy circle, scale,
+    // compass and hint) are drawn on top on every frame without touching it.
+    private Bitmap tileLayer;
+    private int tileLayerWidth = -1;
+    private int tileLayerHeight = -1;
+    private boolean tileLayerDirty = true;
+    private int cachedDrawnTiles = 0;
+    private int cachedMissingTiles = 0;
+    private boolean hadTileFailure = false;
+
+    public PickerMapView(Context context) {
         this(context, null);
     }
 
-    public TrajectoryMapView(Context context, AttributeSet attrs) {
+    public PickerMapView(Context context, AttributeSet attrs) {
         super(context, attrs);
         density = context.getResources().getDisplayMetrics().density;
         scaledDensity = context.getResources().getDisplayMetrics().scaledDensity;
@@ -92,7 +92,7 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
             }
 
             @Override
-            public boolean onSingleTapConfirmed(MotionEvent e) {
+            public boolean onSingleTapUp(MotionEvent e) {
                 if (scaleDetector.isInProgress()) {
                     return false;
                 }
@@ -127,27 +127,20 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
     }
 
     /**
-     * Updates the overlays without changing the user's current viewport.
-     *
-     * @param routePoints waypoints to draw (empty for point mode)
-     * @param position    the marker to draw
-     * @param accuracy    horizontal accuracy radius in metres
-     * @param bearing     travel direction, clockwise from north
-     * @param speed       current speed in m/s; drives the heading pointer
-     * @param isRoute     whether the route polyline should be drawn
-     * @param isLoop      whether to draw the implicit closing leg
-     * @param running     whether to animate the pulse
+     * Updates the selection marker and accuracy radius without rebuilding the
+     * cached tile layer. No-op calls (for example the 200 ms lifecycle poll
+     * while the position is unchanged) do not schedule a redraw at all.
      */
-    public void setData(List<GeoPoint> routePoints, GeoPoint position, double accuracy,
-                        double bearing, double speed, boolean isRoute, boolean isLoop, boolean running) {
-        this.route = routePoints == null ? Collections.emptyList() : new ArrayList<>(routePoints);
-        this.marker = position == null ? new GeoPoint(0.0, 0.0) : position;
-        this.accuracyMeters = accuracy;
-        this.bearingDegrees = bearing;
-        this.speedMps = speed;
-        this.routeMode = isRoute;
-        this.loop = isLoop;
-        this.animate = running;
+    public void setData(GeoPoint position, double accuracy) {
+        if (position == null) {
+            return;
+        }
+        boolean changed = !position.equals(marker) || Double.compare(accuracy, accuracyMeters) != 0;
+        if (!changed) {
+            return;
+        }
+        marker = position;
+        accuracyMeters = accuracy;
         invalidate();
     }
 
@@ -165,66 +158,10 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
         if (point == null) {
             return;
         }
-        pendingFitRoute = null;
         centerLat = WebMercator.clampLatitude(point.latitude);
         centerLon = WebMercator.wrapLongitude(point.longitude);
         zoom = (float) WebMercator.clamp(targetZoom, MIN_ZOOM, MAX_ZOOM);
-        invalidate();
-    }
-
-    /** Fits the given waypoints into the viewport with breathing room. */
-    public void fitRoute(List<GeoPoint> points) {
-        if (points == null || points.isEmpty()) {
-            return;
-        }
-        if (points.size() == 1) {
-            focusOn(points.get(0), 15f);
-            return;
-        }
-        pendingFitRoute = new ArrayList<>(points);
-        if (getWidth() > 0 && getHeight() > 0) {
-            List<GeoPoint> pending = pendingFitRoute;
-            pendingFitRoute = null;
-            fitRouteInternal(pending);
-        }
-    }
-
-    private void fitRouteInternal(List<GeoPoint> points) {
-        int width = getWidth();
-        int height = getHeight();
-        if (width <= 0 || height <= 0 || points == null || points.isEmpty()) {
-            return;
-        }
-        double refX = WebMercator.lonToNormX(points.get(0).longitude);
-        double minX = Double.POSITIVE_INFINITY;
-        double maxX = Double.NEGATIVE_INFINITY;
-        double minY = Double.POSITIVE_INFINITY;
-        double maxY = Double.NEGATIVE_INFINITY;
-        for (GeoPoint point : points) {
-            double dx = WebMercator.lonToNormX(point.longitude) - refX;
-            if (dx > 0.5) {
-                dx -= 1.0;
-            } else if (dx < -0.5) {
-                dx += 1.0;
-            }
-            double x = refX + dx;
-            double y = WebMercator.latToNormY(point.latitude);
-            minX = Math.min(minX, x);
-            maxX = Math.max(maxX, x);
-            minY = Math.min(minY, y);
-            maxY = Math.max(maxY, y);
-        }
-        double spanX = Math.max(1e-12, maxX - minX);
-        double spanY = Math.max(1e-12, maxY - minY);
-        double availableWidth = Math.max(dp(20), width - dp(54) * 2.0);
-        double availableHeight = Math.max(dp(20), height - dp(58) * 2.0);
-        double zoomForX = Math.log(availableWidth / (tileSizePx * spanX)) / Math.log(2.0);
-        double zoomForY = Math.log(availableHeight / (tileSizePx * spanY)) / Math.log(2.0);
-        double best = Math.min(zoomForX, zoomForY);
-        zoom = (float) WebMercator.clamp(best, MIN_ZOOM, MAX_ZOOM);
-        double centerX = (minX + maxX) / 2.0;
-        double centerY = (minY + maxY) / 2.0;
-        setCenterNormalized(centerX, centerY);
+        markTileLayerDirty();
         invalidate();
     }
 
@@ -237,10 +174,10 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
     }
 
     private void zoomAtCenterBy(float delta) {
-        pendingFitRoute = null;
         float next = (float) WebMercator.clamp(zoom + delta, MIN_ZOOM, MAX_ZOOM);
         if (next != zoom) {
             zoom = next;
+            markTileLayerDirty();
             invalidate();
         }
     }
@@ -249,7 +186,6 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
         if (!Float.isFinite(deltaZoom) || deltaZoom == 0f) {
             return;
         }
-        pendingFitRoute = null;
         float next = (float) WebMercator.clamp(zoom + deltaZoom, MIN_ZOOM, MAX_ZOOM);
         if (next == zoom) {
             return;
@@ -264,15 +200,16 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
         double centerY = focusNormY - (focusY - height / 2.0) / newWorld;
         zoom = next;
         setCenterNormalized(centerX, centerY);
+        markTileLayerDirty();
         invalidate();
     }
 
     private void panBy(double distanceX, double distanceY) {
-        pendingFitRoute = null;
         double world = WebMercator.worldSize(tileSizePx, zoom);
         double normX = WebMercator.lonToNormX(centerLon) + distanceX / world;
         double normY = WebMercator.latToNormY(centerLat) + distanceY / world;
         setCenterNormalized(normX, normY);
+        markTileLayerDirty();
         invalidate();
     }
 
@@ -281,6 +218,10 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
         double clampedY = WebMercator.clamp(normY, 0.0, 1.0);
         centerLon = WebMercator.normXToLon(wrapped);
         centerLat = WebMercator.normYToLat(clampedY);
+    }
+
+    private void markTileLayerDirty() {
+        tileLayerDirty = true;
     }
 
     @Override
@@ -310,16 +251,29 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
     @Override
     protected void onSizeChanged(int w, int h, int oldw, int oldh) {
         super.onSizeChanged(w, h, oldw, oldh);
-        if (pendingFitRoute != null && w > 0 && h > 0) {
-            List<GeoPoint> pending = pendingFitRoute;
-            pendingFitRoute = null;
-            fitRouteInternal(pending);
+        recycleTileLayer();
+    }
+
+    @Override
+    protected void onDetachedFromWindow() {
+        recycleTileLayer();
+        super.onDetachedFromWindow();
+    }
+
+    private void recycleTileLayer() {
+        if (tileLayer != null && !tileLayer.isRecycled()) {
+            tileLayer.recycle();
         }
+        tileLayer = null;
+        tileLayerWidth = -1;
+        tileLayerHeight = -1;
+        tileLayerDirty = true;
     }
 
     @Override
     public void onTileLoaded(int z, int x, int y, Bitmap bitmap) {
         hadTileFailure = false;
+        markTileLayerDirty();
         invalidate();
     }
 
@@ -344,50 +298,60 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
         int save = canvas.save();
         canvas.clipPath(clipPath);
 
-        paint.setStyle(Paint.Style.FILL);
-        paint.setShader(new LinearGradient(0, 0, w, h,
-                new int[]{0xFF10283F, 0xFF091727}, null, Shader.TileMode.CLAMP));
-        canvas.drawRect(rect, paint);
-        paint.setShader(null);
-
-        drawBackgroundGrid(canvas, w, h);
-        int[] tileCounts = drawTiles(canvas, w, h);
-        final int drawnTiles = tileCounts[0];
-        final int missingTiles = tileCounts[1];
+        ensureTileLayer(w, h);
+        if (tileLayerDirty) {
+            rebuildTileLayer(w, h);
+        }
+        canvas.drawBitmap(tileLayer, 0, 0, tilePaint);
 
         final double world = WebMercator.worldSize(tileSizePx, zoom);
-        final double pixelsPerMeter = world / (2.0 * Math.PI * GeoUtils.EARTH_RADIUS_METERS
+        final double pixelsPerMeter = world / (2.0 * Math.PI * EARTH_RADIUS_METERS
                 * Math.max(0.02, Math.cos(Math.toRadians(WebMercator.clampLatitude(centerLat)))));
         double[] markerPoint = WebMercator.geoToScreen(centerLat, centerLon, zoom, tileSizePx, getWidth(), getHeight(),
                 marker.latitude, marker.longitude);
         final float markerX = (float) markerPoint[0];
         final float markerY = (float) markerPoint[1];
 
-        float accuracyPx = (float) (accuracyMeters * pixelsPerMeter);
-        if (accuracyPx > dp(1.5f)) {
-            float bounded = Math.min(accuracyPx, Math.max(w, h) * 3f);
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(Ui.withAlpha(Ui.BLUE, 34));
-            canvas.drawCircle(markerX, markerY, bounded, paint);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(Math.max(1f, dp(1.2f)));
-            paint.setColor(Ui.withAlpha(Ui.BLUE, 150));
-            canvas.drawCircle(markerX, markerY, bounded, paint);
-        }
-
-        drawRoute(canvas);
+        drawAccuracy(canvas, markerX, markerY, (float) (accuracyMeters * pixelsPerMeter), w, h);
         drawCompass(canvas, w);
         drawScaleBar(canvas, h, pixelsPerMeter);
         drawHintBadge(canvas);
         drawMarker(canvas, markerX, markerY);
-
-        if (drawnTiles == 0 && missingTiles > 0) {
+        if (cachedDrawnTiles == 0 && cachedMissingTiles > 0) {
             drawTileStatus(canvas, w, h);
         }
         canvas.restoreToCount(save);
-        if (animate) {
-            postInvalidateOnAnimation();
+    }
+
+    private void ensureTileLayer(float w, float h) {
+        int width = (int) Math.ceil(w);
+        int height = (int) Math.ceil(h);
+        if (tileLayer == null || tileLayer.isRecycled()
+                || tileLayerWidth != width || tileLayerHeight != height) {
+            recycleTileLayer();
+            tileLayer = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            tileLayerWidth = width;
+            tileLayerHeight = height;
+            tileLayerDirty = true;
         }
+    }
+
+    /** Draws the expensive background + raster tiles once into the cached layer. */
+    private void rebuildTileLayer(float w, float h) {
+        if (tileLayer == null || tileLayer.isRecycled()) {
+            return;
+        }
+        Canvas layerCanvas = new Canvas(tileLayer);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setShader(new LinearGradient(0, 0, w, h,
+                new int[]{0xFF10283F, 0xFF091727}, null, Shader.TileMode.CLAMP));
+        layerCanvas.drawRect(0, 0, w, h, paint);
+        paint.setShader(null);
+        drawBackgroundGrid(layerCanvas, w, h);
+        int[] counts = drawTiles(layerCanvas, w, h);
+        cachedDrawnTiles = counts[0];
+        cachedMissingTiles = counts[1];
+        tileLayerDirty = false;
     }
 
     private void drawBackgroundGrid(Canvas canvas, float w, float h) {
@@ -403,7 +367,7 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
         }
     }
 
-    /** Draws visible tiles and returns {drawnFromCacheCount, missingCount}. */
+    /** Draws visible tiles into the layer and returns {drawnCount, missingCount}. */
     private int[] drawTiles(Canvas canvas, float w, float h) {
         final int tileZ = (int) WebMercator.clamp(Math.round(zoom), MIN_ZOOM, MAX_ZOOM);
         final float scale = (float) Math.pow(2.0, zoom - tileZ);
@@ -443,95 +407,24 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
         return new int[]{drawn, missing};
     }
 
-    private void drawRoute(Canvas canvas) {
-        if (!routeMode || route.isEmpty()) {
+    private void drawAccuracy(Canvas canvas, float x, float y, float accuracyPx, float w, float h) {
+        if (accuracyPx <= dp(1.5f)) {
             return;
         }
-        final int count = route.size();
-        float[] xs = new float[count];
-        float[] ys = new float[count];
-        routePath.reset();
-        for (int i = 0; i < count; i++) {
-            GeoPoint point = route.get(i);
-            double[] screen = WebMercator.geoToScreen(centerLat, centerLon, zoom, tileSizePx, getWidth(), getHeight(),
-                    point.latitude, point.longitude);
-            xs[i] = (float) screen[0];
-            ys[i] = (float) screen[1];
-            if (i == 0) {
-                routePath.moveTo(xs[i], ys[i]);
-            } else {
-                routePath.lineTo(xs[i], ys[i]);
-            }
-        }
-        if (loop && count > 1) {
-            routePath.lineTo(xs[0], ys[0]);
-        }
+        float bounded = Math.min(accuracyPx, Math.max(w, h) * 3f);
+        paint.setStyle(Paint.Style.FILL);
+        paint.setColor(Ui.withAlpha(Ui.BLUE, 34));
+        canvas.drawCircle(x, y, bounded, paint);
         paint.setStyle(Paint.Style.STROKE);
-        paint.setStrokeCap(Paint.Cap.ROUND);
-        paint.setStrokeJoin(Paint.Join.ROUND);
-        paint.setStrokeWidth(dp(8));
-        paint.setColor(0xCC06111E);
-        canvas.drawPath(routePath, paint);
-        paint.setStrokeWidth(dp(4));
-        paint.setColor(Ui.ACCENT);
-        canvas.drawPath(routePath, paint);
-        paint.setStrokeCap(Paint.Cap.BUTT);
-
-        for (int i = 0; i < count; i++) {
-            float x = xs[i];
-            float y = ys[i];
-            if (x < -dp(30) || y < -dp(30) || x > getWidth() + dp(30) || y > getHeight() + dp(30)) {
-                continue;
-            }
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(i == 0 ? Ui.ACCENT : 0xFF0B2238);
-            canvas.drawCircle(x, y, dp(9), paint);
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(dp(1.7f));
-            paint.setColor(i == 0 ? 0xFFE6FFFA : Ui.ACCENT);
-            canvas.drawCircle(x, y, dp(9), paint);
-            textPaint.setTextAlign(Paint.Align.CENTER);
-            textPaint.setTypeface(Ui.BOLD);
-            textPaint.setTextSize(sp(9.2f));
-            textPaint.setColor(i == 0 ? Ui.ACCENT_INK : Ui.ACCENT);
-            Paint.FontMetrics metrics = textPaint.getFontMetrics();
-            float baseline = y - (metrics.ascent + metrics.descent) / 2f;
-            canvas.drawText(String.valueOf(i + 1), x, baseline, textPaint);
-        }
+        paint.setStrokeWidth(Math.max(1f, dp(1.2f)));
+        paint.setColor(Ui.withAlpha(Ui.BLUE, 150));
+        canvas.drawCircle(x, y, bounded, paint);
     }
 
     private void drawMarker(Canvas canvas, float x, float y) {
-        long now = SystemClock.uptimeMillis();
-        if (animate) {
-            for (int i = 0; i < 2; i++) {
-                float phase = ((now % 1800L) / 1800f + i * 0.5f) % 1f;
-                float pulseRadius = dp(11 + phase * 27);
-                int alpha = (int) (95 * (1f - phase));
-                paint.setStyle(Paint.Style.FILL);
-                paint.setColor(Ui.withAlpha(Ui.ACCENT, alpha));
-                canvas.drawCircle(x, y, pulseRadius, paint);
-            }
-        }
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(0x6606111E);
         canvas.drawCircle(x, y + dp(1), dp(14), paint);
-
-        boolean heading = routeMode && speedMps > 0.05;
-        if (heading) {
-            canvas.save();
-            canvas.rotate((float) bearingDegrees, x, y);
-            headingPath.reset();
-            headingPath.moveTo(x, y - dp(22));
-            headingPath.lineTo(x + dp(7.6f), y - dp(7));
-            headingPath.lineTo(x - dp(7.6f), y - dp(7));
-            headingPath.close();
-            paint.setStyle(Paint.Style.FILL);
-            paint.setColor(0xFFFFF7D6);
-            canvas.drawPath(headingPath, paint);
-            canvas.restore();
-        }
-
-        paint.setStyle(Paint.Style.FILL);
         paint.setColor(0xFFFF7A59);
         canvas.drawCircle(x, y, dp(10.5f), paint);
         paint.setStyle(Paint.Style.STROKE);
@@ -555,14 +448,14 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
         paint.setStrokeWidth(dp(1));
         paint.setColor(Ui.withAlpha(Ui.ACCENT, 150));
         canvas.drawCircle(cx, cy, dp(14), paint);
-        headingPath.reset();
-        headingPath.moveTo(cx, cy - dp(9));
-        headingPath.lineTo(cx + dp(4), cy - dp(1));
-        headingPath.lineTo(cx - dp(4), cy - dp(1));
-        headingPath.close();
+        arrowPath.reset();
+        arrowPath.moveTo(cx, cy - dp(9));
+        arrowPath.lineTo(cx + dp(4), cy - dp(1));
+        arrowPath.lineTo(cx - dp(4), cy - dp(1));
+        arrowPath.close();
         paint.setStyle(Paint.Style.FILL);
         paint.setColor(Ui.ACCENT);
-        canvas.drawPath(headingPath, paint);
+        canvas.drawPath(arrowPath, paint);
         textPaint.setTextAlign(Paint.Align.CENTER);
         textPaint.setTypeface(Ui.BOLD);
         textPaint.setTextSize(sp(7.5f));
@@ -597,7 +490,8 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
         canvas.drawRoundRect(rect, dp(17), dp(17), paint);
         textPaint.setColor(textColor);
         textPaint.setTextAlign(Paint.Align.CENTER);
-        titleBaseline(canvas, message, w / 2f, top + height / 2f, metrics);
+        float baseline = top + height / 2f - (metrics.ascent + metrics.descent) / 2f;
+        canvas.drawText(message, w / 2f, baseline, textPaint);
     }
 
     private void drawPill(Canvas canvas, String label, float left, float top, int fill, int border, int textColor) {
@@ -619,11 +513,6 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
         float baseline = top + height / 2f - (metrics.ascent + metrics.descent) / 2f;
         canvas.drawText(label, left + dp(10), baseline, textPaint);
         textPaint.setTextAlign(Paint.Align.CENTER);
-    }
-
-    private void titleBaseline(Canvas canvas, String text, float centerX, float centerY, Paint.FontMetrics metrics) {
-        float baseline = centerY - (metrics.ascent + metrics.descent) / 2f;
-        canvas.drawText(text, centerX, baseline, textPaint);
     }
 
     private void drawScaleBar(Canvas canvas, float h, double pixelsPerMeter) {

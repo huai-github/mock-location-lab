@@ -8,7 +8,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.content.res.ColorStateList;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -29,13 +28,11 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
-import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 
@@ -45,17 +42,12 @@ import java.util.Locale;
  */
 public final class MainActivity extends Activity {
     private static final String PREFS = "mocklab_draft_v1";
-    private static final String KEY_ROUTE_MODE = "route_mode";
     private static final String KEY_LAT = "lat";
     private static final String KEY_LON = "lon";
     private static final String KEY_ALT = "alt";
     private static final String KEY_ACC = "acc";
     private static final String KEY_INTERVAL = "interval";
-    private static final String KEY_SPEED = "speed";
-    private static final String KEY_LOOP = "loop";
-    private static final String KEY_ROUTE = "route";
     private static final int REQ_PERMISSIONS = 4101;
-    private static final int MAX_WAYPOINTS = 24;
     private static final int DEFAULT_INTERVAL_MS = 100;
     private static final int MIN_INTERVAL_MS = 100;
     private static final int MAX_INTERVAL_MS = 10_000;
@@ -72,29 +64,17 @@ public final class MainActivity extends Activity {
             {30.657349, 104.065837},
             {30.248963, 120.143333}
     };
-    private static final double[][] SAMPLE_SQUARE = {
-            {39.90860, 116.39700}, {39.90920, 116.39700},
-            {39.90920, 116.39800}, {39.90860, 116.39800}
-    };
-    private static final double[][] SAMPLE_BUND = {
-            {31.24100, 121.49000}, {31.23850, 121.49100},
-            {31.23600, 121.49200}, {31.23350, 121.49250}
-    };
-
     private SharedPreferences prefs;
     private FavoriteStore favoriteStore;
     private final List<FavoritePlace> favorites = new ArrayList<>();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
 
-    private boolean routeMode = false;
-    private boolean loop = true;
     private boolean syncingFields = false;
     private double draftLat = 39.908722;
     private double draftLon = 116.397499;
     private double draftAltitude = 50.0;
     private double draftAccuracy = 5.0;
     private int draftIntervalMs = DEFAULT_INTERVAL_MS;
-    private final List<GeoPoint> draftRoute = new ArrayList<>();
 
     private boolean renderedActive = false;
     private boolean idleRendered = false;
@@ -105,29 +85,19 @@ public final class MainActivity extends Activity {
     private TextView telemetry;
     private TextView latValue;
     private TextView lonValue;
-    private TrajectoryMapView mapView;
+    private PickerMapView mapView;
     private EditText mapSearchInput;
     private LinearLayout searchResultsBox;
     private PlaceSearchService placeSearchService;
     private final List<SearchResult> searchResults = new ArrayList<>();
     private int searchGeneration = 0;
-    private ProgressBar routeProgress;
     private LinearLayout favoritesBox;
     private TextView favoriteCount;
     private TextView readinessTag;
     private CheckRow permissionRow;
     private CheckRow mockRow;
-    private TextView modeStaticTab;
-    private TextView modeRouteTab;
-    private LinearLayout staticPanel;
-    private LinearLayout routePanel;
-    private LinearLayout waypointsBox;
-    private TextView routeSummary;
-    private TextView footnote;
-    private TextView loopToggle;
     private EditText latInput;
     private EditText lonInput;
-    private EditText speedInput;
     private EditText altitudeInput;
     private EditText accuracyInput;
     private EditText intervalInput;
@@ -151,10 +121,6 @@ public final class MainActivity extends Activity {
         double altitude;
         double accuracy;
         int intervalMs;
-        boolean routeMode;
-        boolean loop;
-        double speedMps;
-        List<GeoPoint> points;
     }
 
     private final TextWatcher draftWatcher = new TextWatcher() {
@@ -179,7 +145,10 @@ public final class MainActivity extends Activity {
         @Override
         public void run() {
             pollRuntime();
-            uiHandler.postDelayed(this, 200);
+            // Poll quickly while a session is live, but stay quiet while idle
+            // so timer wakeups never compete with map touch/draw work.
+            int delayMs = MockLocationService.getState().active ? 150 : 500;
+            uiHandler.postDelayed(this, delayMs);
         }
     };
 
@@ -196,16 +165,8 @@ public final class MainActivity extends Activity {
         loadDraft();
         applyDraftToInputs();
         attachWatchers();
-        renderWaypoints();
-        styleModeTabs();
-        styleLoopToggle();
-        updateRouteSummary();
         updateReadinessUi();
-        if (routeMode && draftRoute.size() > 1) {
-            mapView.fitRoute(draftRoute);
-        } else {
-            mapView.focusOn(new GeoPoint(draftLat, draftLon), 15f);
-        }
+        mapView.focusOn(new GeoPoint(draftLat, draftLon), 15f);
     }
 
     @Override
@@ -394,7 +355,7 @@ public final class MainActivity extends Activity {
         card.addView(searchResultsBox, Ui.withMargins(Ui.fillWrap(), 0, dp(8), 0, 0));
 
         FrameLayout mapFrame = new FrameLayout(this);
-        mapView = new TrajectoryMapView(this);
+        mapView = new PickerMapView(this);
         mapView.setOnPointSelectedListener(this::onMapPointSelected);
         mapFrame.addView(mapView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -455,14 +416,6 @@ public final class MainActivity extends Activity {
         telemetry = Ui.text(this, "", 11.5f, Ui.MUTED, Ui.MONO);
         card.addView(telemetry, Ui.withMargins(Ui.fillWrap(), 0, dp(13), 0, 0));
 
-        routeProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-        routeProgress.setMax(1000);
-        routeProgress.setIndeterminate(false);
-        routeProgress.setProgressTintList(ColorStateList.valueOf(Ui.ACCENT));
-        routeProgress.setProgressBackgroundTintList(ColorStateList.valueOf(0xFF1A3149));
-        routeProgress.setVisibility(View.GONE);
-        card.addView(routeProgress, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(6)),
-                0, dp(11), 0, 0));
         return card;
     }
 
@@ -860,8 +813,7 @@ public final class MainActivity extends Activity {
         }
         refreshPreview();
         mapView.focusOn(place.point(), Math.max(mapView.getZoom(), 15f));
-        toast(routeMode ? "已填入“" + place.name + "”，可添加为途经点" : "已选用地点“" + place.name + "”",
-                Toast.LENGTH_SHORT);
+        toast("已选用地点“" + place.name + "”", Toast.LENGTH_SHORT);
     }
 
     private void deleteFavorite(int index) {
@@ -903,7 +855,7 @@ public final class MainActivity extends Activity {
         }
         refreshPreview();
         mapView.focusOn(point, Math.max(mapView.getZoom(), 15f));
-        toast(routeMode ? "已定位输入坐标，可添加为途经点" : "已定位到输入坐标", Toast.LENGTH_SHORT);
+        toast("已定位到输入坐标", Toast.LENGTH_SHORT);
     }
 
     private GeoPoint readTypedGeoPoint() {
@@ -957,22 +909,11 @@ public final class MainActivity extends Activity {
         LinearLayout card = surfaceCard();
         LinearLayout header = Ui.horizontal(this);
         TextView title = Ui.text(this, "模拟设置", 16f, Ui.TEXT, Ui.MEDIUM);
-        TextView tag = Ui.text(this, "LOCAL PLAYBACK", 9.5f, Ui.DIM, Ui.MONO_BOLD);
+        TextView tag = Ui.text(this, "POINT MODE", 9.5f, Ui.DIM, Ui.MONO_BOLD);
         tag.setLetterSpacing(0.06f);
         header.addView(title, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         header.addView(tag);
         card.addView(header, Ui.fillWrap());
-
-        LinearLayout tabs = Ui.horizontal(this);
-        tabs.setBackground(Ui.stroked(this, 0xFF0B1628, 0xFF1B3048, 14, 1));
-        tabs.setPadding(dp(4), dp(4), dp(4), dp(4));
-        modeStaticTab = makeTab("定点定位");
-        modeRouteTab = makeTab("路线轨迹");
-        tabs.addView(modeStaticTab, Ui.lp(0, dp(40), 1f));
-        tabs.addView(modeRouteTab, Ui.withMargins(Ui.lp(0, dp(40), 1f), dp(4), 0, 0, 0));
-        modeStaticTab.setOnClickListener(v -> setRouteMode(false));
-        modeRouteTab.setOnClickListener(v -> setRouteMode(true));
-        card.addView(tabs, Ui.withMargins(Ui.fillWrap(), 0, dp(14), 0, 0));
 
         latInput = Ui.numberField(this, "39.908722", true, true);
         lonInput = Ui.numberField(this, "116.397499", true, true);
@@ -989,7 +930,7 @@ public final class MainActivity extends Activity {
                 0, dp(6), 0, 0));
         coordinateRow.addView(lonColumn, Ui.withMargins(Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
                 dp(12), 0, 0, 0));
-        card.addView(coordinateRow, Ui.withMargins(Ui.fillWrap(), 0, dp(16), 0, 0));
+        card.addView(coordinateRow, Ui.withMargins(Ui.fillWrap(), 0, dp(15), 0, 0));
 
         TextView applyCoordinates = Ui.clickableText(this, "定位到输入坐标", 12.5f, Ui.ACCENT,
                 Ui.MEDIUM, Gravity.CENTER);
@@ -998,10 +939,7 @@ public final class MainActivity extends Activity {
         applyCoordinates.setOnClickListener(v -> applyTypedCoordinates());
         card.addView(applyCoordinates, Ui.withMargins(Ui.fillWrap(), 0, dp(11), 0, 0));
 
-        staticPanel = buildStaticPanel();
-        routePanel = buildRoutePanel();
-        card.addView(staticPanel);
-        card.addView(routePanel);
+        card.addView(buildPresetPanel());
 
         View divider = new View(this);
         divider.setBackgroundColor(0xFF1C2D42);
@@ -1024,12 +962,13 @@ public final class MainActivity extends Activity {
                 Ui.withMargins(Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f), dp(10), 0, 0, 0));
         card.addView(paramsRow, Ui.withMargins(Ui.fillWrap(), 0, dp(11), 0, 0));
 
-        footnote = Ui.text(this, "", 11.5f, Ui.DIM, Ui.REGULAR);
+        TextView footnote = Ui.text(this, "可轻触地图、输入经纬度或选用常用地点；系统会将测试位置标记为模拟位置。",
+                11.5f, Ui.DIM, Ui.REGULAR);
         card.addView(footnote, Ui.withMargins(Ui.fillWrap(), 0, dp(14), 0, 0));
         return card;
     }
 
-    private LinearLayout buildStaticPanel() {
+    private LinearLayout buildPresetPanel() {
         LinearLayout panel = Ui.vertical(this);
         panel.setLayoutParams(Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT), 0, dp(15), 0, 0));
@@ -1048,82 +987,9 @@ public final class MainActivity extends Activity {
         scroll.addView(chips);
         panel.addView(scroll, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT), 0, dp(9), 0, 0));
-        TextView hint = Ui.text(this, "可直接修改上方坐标，地图会离线预览当前目标。", 11.5f, Ui.DIM, Ui.REGULAR);
+        TextView hint = Ui.text(this, "快捷坐标和常用地点都可一键填入；修改上方坐标会实时移动地图标记。",
+                11.5f, Ui.DIM, Ui.REGULAR);
         panel.addView(hint, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT), 0, dp(10), 0, 0));
-        return panel;
-    }
-
-    private LinearLayout buildRoutePanel() {
-        LinearLayout panel = Ui.vertical(this);
-        panel.setLayoutParams(Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT), 0, dp(15), 0, 0));
-
-        TextView addButton = Ui.clickableText(this, "＋ 添加途经点", 13.5f, Ui.ACCENT, Ui.MEDIUM, Gravity.CENTER);
-        addButton.setPadding(dp(8), dp(11), dp(8), dp(11));
-        addButton.setBackground(Ui.stroked(this, 0xFF0F3036, Ui.withAlpha(Ui.ACCENT, 120), 12, 1));
-        addButton.setOnClickListener(v -> addCurrentPoint());
-        panel.addView(addButton, Ui.fillWrap());
-
-        routeSummary = Ui.text(this, "", 12f, 0xFFB6C9DE, Ui.REGULAR);
-        panel.addView(routeSummary, Ui.withMargins(Ui.fillWrap(), 0, dp(12), 0, 0));
-
-        waypointsBox = Ui.vertical(this);
-        panel.addView(waypointsBox, Ui.withMargins(Ui.fillWrap(), 0, dp(9), 0, 0));
-
-        HorizontalScrollView actionScroll = new HorizontalScrollView(this);
-        actionScroll.setHorizontalScrollBarEnabled(false);
-        actionScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        LinearLayout actionChips = Ui.horizontal(this);
-        TextView square = makeChip("示例 · 广场环线", Ui.ACCENT, 0xFF102C35, Ui.withAlpha(Ui.ACCENT, 100));
-        square.setOnClickListener(v -> loadSample(SAMPLE_SQUARE, true, "5.0"));
-        TextView bund = makeChip("示例 · 外滩沿江", Ui.BLUE, 0xFF122840, Ui.withAlpha(Ui.BLUE, 100));
-        bund.setOnClickListener(v -> loadSample(SAMPLE_BUND, false, "15"));
-        TextView undo = makeChip("撤销上一点", Ui.MUTED, Ui.SURFACE_ALT, Ui.BORDER);
-        undo.setOnClickListener(v -> undoWaypoint());
-        TextView clear = makeChip("清空路线", Ui.DANGER, 0xFF2A1620, Ui.withAlpha(Ui.DANGER, 90));
-        clear.setOnClickListener(v -> clearRoute());
-        actionChips.addView(square, chipParams(0, dp(8)));
-        actionChips.addView(bund, chipParams(0, dp(8)));
-        actionChips.addView(undo, chipParams(0, dp(8)));
-        actionChips.addView(clear, chipParams(0, dp(0)));
-        actionScroll.addView(actionChips);
-        panel.addView(actionScroll, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT), 0, dp(11), 0, 0));
-
-        LinearLayout speedRow = Ui.horizontal(this);
-        speedRow.setGravity(Gravity.BOTTOM);
-        LinearLayout speedColumn = Ui.vertical(this);
-        speedColumn.addView(Ui.text(this, "路线速度 (m/s)", 11f, Ui.MUTED, Ui.MEDIUM));
-        speedInput = Ui.numberField(this, "5.0", true, false);
-        speedColumn.addView(speedInput, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT, dp(48)),
-                0, dp(6), 0, 0));
-        speedRow.addView(speedColumn, Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-
-        loopToggle = Ui.clickableText(this, "", 12.5f, Ui.ACCENT, Ui.MEDIUM, Gravity.CENTER);
-        loopToggle.setPadding(dp(14), 0, dp(14), 0);
-        loopToggle.setOnClickListener(v -> toggleLoop());
-        speedRow.addView(loopToggle, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(48)),
-                dp(10), 0, 0, 0));
-        panel.addView(speedRow, Ui.withMargins(Ui.fillWrap(), 0, dp(16), 0, 0));
-
-        HorizontalScrollView speedScroll = new HorizontalScrollView(this);
-        speedScroll.setHorizontalScrollBarEnabled(false);
-        speedScroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        LinearLayout speedChips = Ui.horizontal(this);
-        String[] labels = {"步行 1.4", "骑行 5", "驾车 15", "高速 30"};
-        String[] values = {"1.4", "5", "15", "30"};
-        for (int i = 0; i < labels.length; i++) {
-            final String value = values[i];
-            TextView chip = makeChip(labels[i], Ui.MUTED, Ui.SURFACE_ALT, Ui.BORDER);
-            chip.setOnClickListener(v -> {
-                speedInput.setText(value);
-                speedInput.setSelection(speedInput.getText().length());
-            });
-            speedChips.addView(chip, chipParams(0, i == labels.length - 1 ? 0 : dp(7)));
-        }
-        speedScroll.addView(speedChips);
-        panel.addView(speedScroll, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT), 0, dp(10), 0, 0));
         return panel;
     }
@@ -1136,22 +1002,11 @@ public final class MainActivity extends Activity {
         return column;
     }
 
-    private TextView makeTab(String text) {
-        TextView tab = Ui.clickableText(this, text, 13.5f, Ui.MUTED, Ui.MEDIUM, Gravity.CENTER);
-        tab.setBackground(null);
-        return tab;
-    }
-
     private TextView makeChip(String text, int textColor, int fill, int stroke) {
         TextView chip = Ui.clickableText(this, text, 12f, textColor, Ui.MEDIUM, Gravity.CENTER);
         chip.setPadding(dp(14), dp(8), dp(14), dp(8));
         chip.setBackground(Ui.stroked(this, fill, stroke, 18, 1));
         return chip;
-    }
-
-    private LinearLayout.LayoutParams chipParams(int left, int right) {
-        return Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
-                left, 0, right, 0);
     }
 
     private LinearLayout buildDock() {
@@ -1184,10 +1039,6 @@ public final class MainActivity extends Activity {
             if (!state.active) {
                 return;
             }
-            if (state.completed) {
-                toast("路线已到达终点，可点击“停止”结束会话", Toast.LENGTH_SHORT);
-                return;
-            }
             sendControl(state.paused ? MockLocationService.ACTION_RESUME : MockLocationService.ACTION_PAUSE);
         });
         updateButton.setOnClickListener(v -> onStartClicked());
@@ -1218,8 +1069,6 @@ public final class MainActivity extends Activity {
     }
 
     private void loadDraft() {
-        routeMode = prefs.getBoolean(KEY_ROUTE_MODE, false);
-        loop = prefs.getBoolean(KEY_LOOP, true);
         draftLat = parseDouble(prefs.getString(KEY_LAT, null), 39.908722, -90.0, 90.0);
         draftLon = parseDouble(prefs.getString(KEY_LON, null), 116.397499, -180.0, 180.0);
         draftAltitude = parseDouble(prefs.getString(KEY_ALT, null), 50.0, -500.0, 12_000.0);
@@ -1227,30 +1076,6 @@ public final class MainActivity extends Activity {
         int loadedInterval = parseInt(prefs.getString(KEY_INTERVAL, null), DEFAULT_INTERVAL_MS);
         draftIntervalMs = loadedInterval >= MIN_INTERVAL_MS && loadedInterval <= MAX_INTERVAL_MS
                 ? loadedInterval : DEFAULT_INTERVAL_MS;
-        draftRoute.clear();
-        String encoded = prefs.getString(KEY_ROUTE, "");
-        if (encoded != null && !encoded.isEmpty()) {
-            String[] entries = encoded.split(";");
-            for (String entry : entries) {
-                if (draftRoute.size() >= MAX_WAYPOINTS) {
-                    break;
-                }
-                String[] pair = entry.split(",");
-                if (pair.length != 2) {
-                    continue;
-                }
-                try {
-                    double lat = Double.parseDouble(pair[0]);
-                    double lon = Double.parseDouble(pair[1]);
-                    if (Double.isFinite(lat) && Double.isFinite(lon)
-                            && lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0) {
-                        draftRoute.add(new GeoPoint(lat, lon));
-                    }
-                } catch (NumberFormatException ignored) {
-                    // Skip a corrupt saved waypoint.
-                }
-            }
-        }
     }
 
     private void applyDraftToInputs() {
@@ -1260,9 +1085,6 @@ public final class MainActivity extends Activity {
         altitudeInput.setText(formatNumber(draftAltitude));
         accuracyInput.setText(formatNumber(draftAccuracy));
         intervalInput.setText(String.valueOf(draftIntervalMs));
-        String savedSpeed = prefs.getString(KEY_SPEED, "5.0");
-        Double parsedSpeed = parseLooseDouble(savedSpeed);
-        speedInput.setText(parsedSpeed != null && parsedSpeed > 0.0 ? savedSpeed : "5.0");
         syncingFields = false;
     }
 
@@ -1270,23 +1092,12 @@ public final class MainActivity extends Activity {
         if (prefs == null || latInput == null) {
             return;
         }
-        StringBuilder builder = new StringBuilder();
-        for (GeoPoint point : draftRoute) {
-            if (builder.length() > 0) {
-                builder.append(';');
-            }
-            builder.append(Double.toString(point.latitude)).append(',').append(Double.toString(point.longitude));
-        }
         prefs.edit()
-                .putBoolean(KEY_ROUTE_MODE, routeMode)
-                .putBoolean(KEY_LOOP, loop)
                 .putString(KEY_LAT, Double.toString(draftLat))
                 .putString(KEY_LON, Double.toString(draftLon))
                 .putString(KEY_ALT, Double.toString(draftAltitude))
                 .putString(KEY_ACC, Double.toString(draftAccuracy))
                 .putString(KEY_INTERVAL, String.valueOf(draftIntervalMs))
-                .putString(KEY_SPEED, speedInput.getText().toString().trim())
-                .putString(KEY_ROUTE, builder.toString())
                 .apply();
     }
 
@@ -1333,199 +1144,6 @@ public final class MainActivity extends Activity {
         } else {
             mapView.focusOn(new GeoPoint(draftLat, draftLon), Math.max(mapView.getZoom(), 15f));
         }
-    }
-
-    private void setRouteMode(boolean route) {
-        routeMode = route;
-        styleModeTabs();
-        refreshPreview();
-    }
-
-    private void styleModeTabs() {
-        styleTab(modeStaticTab, !routeMode);
-        styleTab(modeRouteTab, routeMode);
-        Ui.setVisible(staticPanel, !routeMode);
-        Ui.setVisible(routePanel, routeMode);
-        footnote.setText(routeMode
-                ? "可轻触地图或输入坐标后添加途经点；路线按相邻点直线插值，循环时自动闭合。"
-                : "可轻触地图、输入经纬度或选用常用地点；系统会将测试位置标记为模拟位置。");
-    }
-
-    private void styleTab(TextView tab, boolean selected) {
-        if (selected) {
-            tab.setBackground(Ui.gradient(this, new int[]{0xFF2DD4BF, 0xFF5EEAD4}, 11));
-            tab.setTextColor(Ui.ACCENT_INK);
-            tab.setTypeface(Ui.BOLD);
-        } else {
-            tab.setBackground(null);
-            tab.setTextColor(Ui.MUTED);
-            tab.setTypeface(Ui.MEDIUM);
-        }
-    }
-
-    private void toggleLoop() {
-        loop = !loop;
-        styleLoopToggle();
-        updateRouteSummary();
-        refreshPreview();
-    }
-
-    private void styleLoopToggle() {
-        if (loopToggle == null) {
-            return;
-        }
-        loopToggle.setText(loop ? "循环播放 · 开" : "循环播放 · 关");
-        loopToggle.setTextColor(loop ? Ui.ACCENT : Ui.MUTED);
-        loopToggle.setBackground(loop
-                ? Ui.stroked(this, 0xFF103332, Ui.withAlpha(Ui.ACCENT, 160), 14, 1)
-                : Ui.stroked(this, Ui.SURFACE_ALT, Ui.BORDER, 14, 1));
-    }
-
-    private void addCurrentPoint() {
-        Double lat = parseLooseDouble(latInput.getText().toString());
-        Double lon = parseLooseDouble(lonInput.getText().toString());
-        if (lat == null || lat < -90.0 || lat > 90.0) {
-            latInput.setError("纬度需为 -90 到 90 之间的数值");
-            latInput.requestFocus();
-            toast("请检查纬度输入", Toast.LENGTH_SHORT);
-            return;
-        }
-        if (lon == null || lon < -180.0 || lon > 180.0) {
-            lonInput.setError("经度需为 -180 到 180 之间的数值");
-            lonInput.requestFocus();
-            toast("请检查经度输入", Toast.LENGTH_SHORT);
-            return;
-        }
-        if (draftRoute.size() >= MAX_WAYPOINTS) {
-            toast("最多支持 " + MAX_WAYPOINTS + " 个途经点", Toast.LENGTH_SHORT);
-            return;
-        }
-        GeoPoint point = new GeoPoint(lat, lon);
-        if (!draftRoute.isEmpty() && draftRoute.get(draftRoute.size() - 1).equals(point)) {
-            toast("该点与上一途经点相同，请修改坐标后再添加", Toast.LENGTH_SHORT);
-            return;
-        }
-        draftRoute.add(point);
-        latInput.setError(null);
-        lonInput.setError(null);
-        renderWaypoints();
-        updateRouteSummary();
-        refreshPreview();
-    }
-
-    private void removeWaypoint(int index) {
-        if (index < 0 || index >= draftRoute.size()) {
-            return;
-        }
-        draftRoute.remove(index);
-        renderWaypoints();
-        updateRouteSummary();
-        refreshPreview();
-    }
-
-    private void undoWaypoint() {
-        if (draftRoute.isEmpty()) {
-            toast("路线中还没有途经点", Toast.LENGTH_SHORT);
-            return;
-        }
-        draftRoute.remove(draftRoute.size() - 1);
-        renderWaypoints();
-        updateRouteSummary();
-        refreshPreview();
-    }
-
-    private void clearRoute() {
-        if (draftRoute.isEmpty()) {
-            toast("路线已经是空的", Toast.LENGTH_SHORT);
-            return;
-        }
-        draftRoute.clear();
-        renderWaypoints();
-        updateRouteSummary();
-        refreshPreview();
-    }
-
-    private void loadSample(double[][] points, boolean shouldLoop, String speedValue) {
-        draftRoute.clear();
-        for (double[] pair : points) {
-            draftRoute.add(new GeoPoint(pair[0], pair[1]));
-        }
-        loop = shouldLoop;
-        styleLoopToggle();
-        speedInput.setText(speedValue);
-        speedInput.setSelection(speedInput.getText().length());
-        draftLat = points[0][0];
-        draftLon = points[0][1];
-        syncingFields = true;
-        latInput.setText(String.format(Locale.US, "%.6f", draftLat));
-        lonInput.setText(String.format(Locale.US, "%.6f", draftLon));
-        syncingFields = false;
-        latInput.setError(null);
-        lonInput.setError(null);
-        renderWaypoints();
-        updateRouteSummary();
-        refreshPreview();
-        if (MockLocationService.getState().active) {
-            toast("已载入示例路线，点击底部“更新”后开始播放", Toast.LENGTH_LONG);
-        } else {
-            mapView.fitRoute(draftRoute);
-            toast("已载入示例路线，可按“开始模拟定位”测试", Toast.LENGTH_SHORT);
-        }
-    }
-
-    private void renderWaypoints() {
-        if (waypointsBox == null) {
-            return;
-        }
-        waypointsBox.removeAllViews();
-        for (int i = 0; i < draftRoute.size(); i++) {
-            final int index = i;
-            GeoPoint point = draftRoute.get(i);
-            LinearLayout row = Ui.horizontal(this);
-            row.setBackground(Ui.rounded(this, Ui.SURFACE_ALT, 11));
-            row.setPadding(dp(9), dp(7), dp(8), dp(7));
-            TextView number = Ui.text(this, String.valueOf(i + 1), 10.5f,
-                    i == 0 ? Ui.ACCENT_INK : Ui.ACCENT, Ui.BOLD);
-            number.setGravity(Gravity.CENTER);
-            number.setBackground(Ui.rounded(this, i == 0 ? Ui.ACCENT : 0xFF123A3E, 11));
-            row.addView(number, Ui.lp(dp(23), dp(23)));
-            TextView coordinates = Ui.text(this, point.formatted(), 12f, Ui.TEXT, Ui.MONO);
-            row.addView(coordinates, Ui.withMargins(Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
-                    dp(10), 0, dp(6), 0));
-            TextView remove = Ui.clickableText(this, "移除", 11.5f, Ui.DANGER, Ui.MEDIUM, Gravity.CENTER);
-            remove.setPadding(dp(7), dp(5), dp(7), dp(5));
-            remove.setOnClickListener(v -> removeWaypoint(index));
-            row.addView(remove);
-            waypointsBox.addView(row, Ui.withMargins(Ui.fillWrap(), 0, 0, 0, dp(6)));
-        }
-    }
-
-    private void updateRouteSummary() {
-        if (routeSummary == null) {
-            return;
-        }
-        int count = draftRoute.size();
-        if (count == 0) {
-            routeSummary.setText("尚未添加途经点 · 至少添加 2 个点即可播放路线");
-            return;
-        }
-        if (count == 1) {
-            routeSummary.setText("1 个途经点 · 再添加 1 个不同的点即可播放");
-            return;
-        }
-        double total = 0.0;
-        for (int i = 0; i < count - 1; i++) {
-            GeoPoint a = draftRoute.get(i);
-            GeoPoint b = draftRoute.get(i + 1);
-            total += GeoUtils.haversineMeters(a.latitude, a.longitude, b.latitude, b.longitude);
-        }
-        if (loop) {
-            GeoPoint last = draftRoute.get(count - 1);
-            GeoPoint first = draftRoute.get(0);
-            total += GeoUtils.haversineMeters(last.latitude, last.longitude, first.latitude, first.longitude);
-        }
-        String length = TrajectoryMapView.formatDistance(total);
-        routeSummary.setText(String.format(Locale.US, "%d 个途经点 · 全程 %s · %s", count, length, loop ? "循环" : "单程"));
     }
 
     // ------------------------------------------------------------------ Runtime UI
@@ -1576,8 +1194,7 @@ public final class MainActivity extends Activity {
     }
 
     private String controlKey(SessionState state) {
-        return (state.paused ? "paused" : state.completed ? "completed" : "running")
-                + "|" + state.routeMode + "|" + state.loop;
+        return state.paused ? "paused" : "running";
     }
 
     private void renderActive(SessionState state) {
@@ -1588,58 +1205,23 @@ public final class MainActivity extends Activity {
             lastControlKey = key;
             Ui.setVisible(startButton, false);
             Ui.setVisible(activeControls, true);
-            if (state.paused) {
-                paintPill("● 已暂停", Ui.AMBER, 0xFF3A2C0E);
-                pauseButton.setText("继续");
-                pauseButton.setAlpha(1f);
-                pauseButton.setClickable(true);
-            } else if (state.completed) {
-                paintPill("● 已完成", Ui.BLUE, 0xFF132F4D);
-                pauseButton.setText("已结束");
-                pauseButton.setAlpha(0.45f);
-                pauseButton.setClickable(false);
-            } else {
-                paintPill("● 模拟中", Ui.ACCENT, 0xFF0D3B3A);
-                pauseButton.setText("暂停");
-                pauseButton.setAlpha(1f);
-                pauseButton.setClickable(true);
-            }
+            paintPill(state.paused ? "● 已暂停" : "● 模拟中",
+                    state.paused ? Ui.AMBER : Ui.ACCENT,
+                    state.paused ? 0xFF3A2C0E : 0xFF0D3B3A);
+            pauseButton.setText(state.paused ? "继续" : "暂停");
         }
         latValue.setText(formatCoordinate(state.latitude));
         lonValue.setText(formatCoordinate(state.longitude));
         GeoPoint live = new GeoPoint(state.latitude, state.longitude);
         if (newlyActive) {
-            if (state.routeMode && state.route.size() > 1) {
-                mapView.fitRoute(state.route);
-            } else {
-                mapView.focusOn(live, Math.max(mapView.getZoom(), 15f));
-            }
+            mapView.focusOn(live, Math.max(mapView.getZoom(), 15f));
         }
-        mapView.setData(state.routeMode ? state.route : Collections.emptyList(), live,
-                state.accuracyMeters, state.bearingDegrees, state.speedMps,
-                state.routeMode, state.loop, !state.paused && !state.completed);
+        mapView.setData(live, state.accuracyMeters);
         telemetry.setTextColor(0xFF9FDAD4);
-        if (state.routeMode) {
-            String prefix = state.paused ? "已暂停 · " : state.completed ? "已完成 · " : "";
-            double remaining = Math.max(0.0, state.totalMeters - state.traveledMeters);
-            String line1 = String.format(Locale.US, "%s速度 %.2f m/s · 航向 %03.0f° · 间隔 %d ms",
-                    prefix, state.speedMps, state.bearingDegrees, state.intervalMs);
-            String line2 = String.format(Locale.US, "已行进 %s / 全程 %s · 剩余 %s",
-                    TrajectoryMapView.formatDistance(state.traveledMeters),
-                    TrajectoryMapView.formatDistance(state.totalMeters),
-                    TrajectoryMapView.formatDistance(remaining));
-            telemetry.setText(line1 + "\n" + line2);
-            routeProgress.setVisibility(View.VISIBLE);
-            int progress = state.totalMeters > 0.0
-                    ? (int) Math.round(1000.0 * state.traveledMeters / state.totalMeters) : 0;
-            routeProgress.setProgress(Math.max(0, Math.min(1000, progress)));
-        } else {
-            String line1 = state.paused ? "定点保持 · 已暂停" : "定点保持 · 速度 0.00 m/s";
-            String line2 = String.format(Locale.US, "精度 ±%.1f m · 海拔 %.1f m · 间隔 %d ms",
-                    state.accuracyMeters, state.altitudeMeters, state.intervalMs);
-            telemetry.setText(line1 + "\n" + line2);
-            routeProgress.setVisibility(View.GONE);
-        }
+        String line1 = state.paused ? "定点保持 · 已暂停" : "定点保持 · 正在推送模拟位置";
+        String line2 = String.format(Locale.US, "精度 ±%.1f m · 海拔 %.1f m · 间隔 %d ms",
+                state.accuracyMeters, state.altitudeMeters, state.intervalMs);
+        telemetry.setText(line1 + "\n" + line2);
     }
 
     private void renderIdle() {
@@ -1648,11 +1230,8 @@ public final class MainActivity extends Activity {
         lastControlKey = null;
         Ui.setVisible(startButton, true);
         Ui.setVisible(activeControls, false);
-        pauseButton.setAlpha(1f);
-        pauseButton.setClickable(true);
         pauseButton.setText("暂停");
         paintPill("● 待机", Ui.MUTED, Ui.SURFACE_ALT);
-        routeProgress.setVisibility(View.GONE);
         telemetry.setTextColor(Ui.MUTED);
         refreshPreview();
     }
@@ -1672,14 +1251,12 @@ public final class MainActivity extends Activity {
             return;
         }
         GeoPoint preview = new GeoPoint(draftLat, draftLon);
-        mapView.setData(routeMode ? draftRoute : Collections.emptyList(), preview,
-                draftAccuracy, 0.0, 0.0, routeMode, loop, false);
+        mapView.setData(preview, draftAccuracy);
         latValue.setText(formatCoordinate(preview.latitude));
         lonValue.setText(formatCoordinate(preview.longitude));
         String line1 = String.format(Locale.US, "选点预览 · 精度 ±%.1f m · 海拔 %.1f m", draftAccuracy, draftAltitude);
         String line2 = String.format(Locale.US, "点击地图或输入坐标选点 · 间隔 %d ms", draftIntervalMs);
         telemetry.setText(line1 + "\n" + line2);
-        routeProgress.setVisibility(View.GONE);
     }
 
     // ------------------------------------------------------------------ Actions
@@ -1735,30 +1312,13 @@ public final class MainActivity extends Activity {
         }
         persistDraft();
         lastShownError = null;
-        if (config.routeMode) {
-            mapView.fitRoute(config.points);
-        } else {
-            mapView.focusOn(new GeoPoint(config.latitude, config.longitude), Math.max(mapView.getZoom(), 15f));
-        }
+        mapView.focusOn(new GeoPoint(config.latitude, config.longitude), Math.max(mapView.getZoom(), 15f));
         Intent intent = new Intent(this, MockLocationService.class).setAction(MockLocationService.ACTION_START);
         intent.putExtra(MockLocationService.EXTRA_LAT, config.latitude);
         intent.putExtra(MockLocationService.EXTRA_LON, config.longitude);
         intent.putExtra(MockLocationService.EXTRA_ALTITUDE, config.altitude);
         intent.putExtra(MockLocationService.EXTRA_ACCURACY, config.accuracy);
         intent.putExtra(MockLocationService.EXTRA_INTERVAL_MS, config.intervalMs);
-        intent.putExtra(MockLocationService.EXTRA_ROUTE_MODE, config.routeMode);
-        intent.putExtra(MockLocationService.EXTRA_LOOP, config.loop);
-        intent.putExtra(MockLocationService.EXTRA_SPEED_MPS, config.speedMps);
-        if (config.routeMode) {
-            double[] lats = new double[config.points.size()];
-            double[] lons = new double[config.points.size()];
-            for (int i = 0; i < config.points.size(); i++) {
-                lats[i] = config.points.get(i).latitude;
-                lons[i] = config.points.get(i).longitude;
-            }
-            intent.putExtra(MockLocationService.EXTRA_ROUTE_LATS, lats);
-            intent.putExtra(MockLocationService.EXTRA_ROUTE_LONS, lons);
-        }
         try {
             startForegroundService(intent);
         } catch (RuntimeException e) {
@@ -1770,44 +1330,16 @@ public final class MainActivity extends Activity {
     private Config readConfig() {
         clearErrors();
         Config config = new Config();
-        config.routeMode = routeMode;
-        config.loop = loop;
-
-        if (!routeMode) {
-            Double lat = parseLooseDouble(latInput.getText().toString());
-            if (lat == null || lat < -90.0 || lat > 90.0) {
-                return failField(latInput, "纬度需为 -90 到 90 之间的数值");
-            }
-            Double lon = parseLooseDouble(lonInput.getText().toString());
-            if (lon == null || lon < -180.0 || lon > 180.0) {
-                return failField(lonInput, "经度需为 -180 到 180 之间的数值");
-            }
-            config.latitude = lat;
-            config.longitude = lon;
-        } else {
-            if (draftRoute.size() < 2) {
-                toast("路线模式至少需要 2 个不同的途经点，请先添加途经点或载入示例路线", Toast.LENGTH_LONG);
-                return null;
-            }
-            config.points = new ArrayList<>(draftRoute);
-            config.latitude = draftRoute.get(0).latitude;
-            config.longitude = draftRoute.get(0).longitude;
-            Double speed = parseLooseDouble(speedInput.getText().toString());
-            if (speed == null || !(speed > 0.0) || speed > 300.0) {
-                return failField(speedInput, "路线速度需大于 0 且不超过 300 m/s");
-            }
-            try {
-                RouteSimulator probe = new RouteSimulator(config.points, speed, loop);
-                if (probe.totalMeters() <= 1e-6) {
-                    toast("路线总长度为 0，请添加不同的途经点", Toast.LENGTH_LONG);
-                    return null;
-                }
-            } catch (IllegalArgumentException e) {
-                toast(e.getMessage() == null ? "路线参数无效" : e.getMessage(), Toast.LENGTH_LONG);
-                return null;
-            }
-            config.speedMps = speed;
+        Double lat = parseLooseDouble(latInput.getText().toString());
+        if (lat == null || lat < -90.0 || lat > 90.0) {
+            return failField(latInput, "纬度需为 -90 到 90 之间的数值");
         }
+        Double lon = parseLooseDouble(lonInput.getText().toString());
+        if (lon == null || lon < -180.0 || lon > 180.0) {
+            return failField(lonInput, "经度需为 -180 到 180 之间的数值");
+        }
+        config.latitude = lat;
+        config.longitude = lon;
 
         Double altitude = parseLooseDouble(altitudeInput.getText().toString());
         if (altitude == null || altitude < -500.0 || altitude > 12_000.0) {
@@ -1846,7 +1378,6 @@ public final class MainActivity extends Activity {
         altitudeInput.setError(null);
         accuracyInput.setError(null);
         intervalInput.setError(null);
-        speedInput.setError(null);
     }
 
     private void sendControl(String action) {
