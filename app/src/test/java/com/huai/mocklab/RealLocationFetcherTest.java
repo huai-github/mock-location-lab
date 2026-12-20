@@ -61,6 +61,10 @@ public class RealLocationFetcherTest {
         return shadow;
     }
 
+    private static void idleMainLooper() {
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+    }
+
     @Test
     public void accurateFreshGpsFixCompletesImmediately() {
         Context context = RuntimeEnvironment.getApplication();
@@ -72,6 +76,7 @@ public class RealLocationFetcherTest {
 
         Location gps = fix(LocationManager.GPS_PROVIDER, 36.687853, 117.269474, 8f);
         shadow.simulateLocation(gps);
+        idleMainLooper();
 
         assertFalse(fetcher.isRunning());
         assertNull(capture.error);
@@ -92,11 +97,13 @@ public class RealLocationFetcherTest {
 
         Location coarse = fix(LocationManager.NETWORK_PROVIDER, 36.68, 117.26, 650f);
         shadow.simulateLocation(coarse);
+        idleMainLooper();
         assertTrue("A coarse fix should not finish while a better fix may still arrive", fetcher.isRunning());
         assertNull(capture.location);
 
         Location gps = fix(LocationManager.GPS_PROVIDER, 36.687853, 117.269474, 11f);
         shadow.simulateLocation(gps);
+        idleMainLooper();
         assertFalse(fetcher.isRunning());
         assertNotNull(capture.location);
         assertEquals(LocationManager.GPS_PROVIDER, capture.location.getProvider());
