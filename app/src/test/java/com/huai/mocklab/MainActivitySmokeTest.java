@@ -47,6 +47,10 @@ public class MainActivitySmokeTest {
         assertNotNull(findExact(decor, "常用地点"));
         assertNotNull(findExact(decor, "＋ 保存当前点"));
         assertNotNull(findExact(decor, "定位到输入坐标"));
+        TextView realLocation = findExact(decor, "获取当前真实位置");
+        assertNotNull(realLocation);
+        assertTrue(realLocation.isClickable());
+        assertTrue(realLocation.getBackground() instanceof RippleDrawable);
         assertNotNull(findExact(decor, "模拟设置"));
         assertNotNull(findExact(decor, "● 待机"));
         // Route playback has been removed completely, including its controls.

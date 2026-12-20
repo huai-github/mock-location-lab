@@ -8,6 +8,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
+import android.location.Location;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -89,6 +90,9 @@ public final class MainActivity extends Activity {
     private EditText mapSearchInput;
     private LinearLayout searchResultsBox;
     private PlaceSearchService placeSearchService;
+    private RealLocationFetcher realLocationFetcher;
+    private TextView realLocationButton;
+    private boolean fetchingRealLocation = false;
     private final List<SearchResult> searchResults = new ArrayList<>();
     private int searchGeneration = 0;
     private LinearLayout favoritesBox;
@@ -161,6 +165,7 @@ public final class MainActivity extends Activity {
         favoriteStore = new FavoriteStore(this);
         favorites.addAll(favoriteStore.load());
         placeSearchService = new PlaceSearchService();
+        realLocationFetcher = new RealLocationFetcher(this);
         buildUi();
         loadDraft();
         applyDraftToInputs();
@@ -180,6 +185,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onPause() {
         uiHandler.removeCallbacks(uiPoll);
+        cancelRealLocationFetch();
         persistDraft();
         super.onPause();
     }
@@ -189,6 +195,9 @@ public final class MainActivity extends Activity {
         uiHandler.removeCallbacks(uiPoll);
         if (placeSearchService != null) {
             placeSearchService.shutdown();
+        }
+        if (realLocationFetcher != null) {
+            realLocationFetcher.cancel();
         }
         super.onDestroy();
     }
@@ -415,6 +424,16 @@ public final class MainActivity extends Activity {
 
         telemetry = Ui.text(this, "", 11.5f, Ui.MUTED, Ui.MONO);
         card.addView(telemetry, Ui.withMargins(Ui.fillWrap(), 0, dp(13), 0, 0));
+
+        realLocationButton = Ui.clickableText(this, "获取当前真实位置", 13f, Ui.BLUE,
+                Ui.MEDIUM, Gravity.CENTER);
+        realLocationButton.setPadding(dp(10), dp(12), dp(10), dp(12));
+        realLocationButton.setBackground(Ui.ripple(this,
+                Ui.stroked(this, 0xFF102A3C, Ui.withAlpha(Ui.BLUE, 150), 12, 1),
+                12, Ui.withAlpha(Ui.BLUE, 90)));
+        realLocationButton.setContentDescription("获取当前真实位置");
+        realLocationButton.setOnClickListener(v -> onRealLocationClicked());
+        card.addView(realLocationButton, Ui.withMargins(Ui.fillWrap(), 0, dp(13), 0, 0));
 
         return card;
     }
@@ -897,6 +916,119 @@ public final class MainActivity extends Activity {
         mapView.focusOn(target, Math.max(mapView.getZoom(), 15f));
     }
 
+    // ------------------------------------------------------------------ Real device location
+
+    private void onRealLocationClicked() {
+        if (fetchingRealLocation) {
+            return;
+        }
+        if (MockLocationService.getState().active) {
+            toast("正在模拟定位，系统真实定位暂不可用；请先点击“停止”再获取", Toast.LENGTH_LONG);
+            return;
+        }
+        if (!MockLocationController.hasFineLocationPermission(this)) {
+            toast("请先授予精确位置权限，才能获取当前真实位置", Toast.LENGTH_SHORT);
+            requestRuntimePermissions();
+            return;
+        }
+        if (!RealLocationFetcher.isLocationServiceEnabled(this)) {
+            toast("请先开启系统定位服务（位置信息），再获取当前真实位置", Toast.LENGTH_LONG);
+            openLocationSettings();
+            return;
+        }
+        fetchingRealLocation = true;
+        updateRealLocationButton();
+        realLocationFetcher.fetch(new RealLocationFetcher.Callback() {
+            @Override
+            public void onLocation(Location location) {
+                fetchingRealLocation = false;
+                updateRealLocationButton();
+                if (isFinishing() || isDestroyed() || MockLocationService.getState().active) {
+                    return;
+                }
+                applyRealLocation(location);
+            }
+
+            @Override
+            public void onFailure(String message) {
+                fetchingRealLocation = false;
+                updateRealLocationButton();
+                if (!isFinishing() && !isDestroyed()) {
+                    toast(message, Toast.LENGTH_LONG);
+                }
+            }
+        });
+    }
+
+    private void applyRealLocation(Location location) {
+        final double latitude = location.getLatitude();
+        final double longitude = location.getLongitude();
+        if (!Double.isFinite(latitude) || !Double.isFinite(longitude)
+                || latitude < -90.0 || latitude > 90.0 || longitude < -180.0 || longitude > 180.0) {
+            toast("系统返回了无效的真实位置，请稍后重试", Toast.LENGTH_LONG);
+            return;
+        }
+        draftLat = latitude;
+        draftLon = longitude;
+        syncingFields = true;
+        latInput.setText(String.format(Locale.US, "%.6f", draftLat));
+        lonInput.setText(String.format(Locale.US, "%.6f", draftLon));
+        syncingFields = false;
+        clearCoordinateErrors();
+        refreshPreview();
+        mapView.focusOn(new GeoPoint(draftLat, draftLon), Math.max(mapView.getZoom(), 16f));
+
+        String provider = location.getProvider();
+        String providerLabel;
+        if ("gps".equals(provider)) {
+            providerLabel = "GPS";
+        } else if ("network".equals(provider)) {
+            providerLabel = "网络定位";
+        } else if (provider == null || provider.trim().isEmpty()) {
+            providerLabel = "系统定位";
+        } else {
+            providerLabel = provider;
+        }
+        float accuracy = location.getAccuracy();
+        String accuracyText = accuracy > 0f && Float.isFinite(accuracy)
+                ? String.format(Locale.US, "精度约 ±%.0f m", accuracy) : "精度未知";
+        toast("已获取当前真实位置（" + providerLabel + "，" + accuracyText + "），可点击“＋ 保存当前点”收藏",
+                Toast.LENGTH_LONG);
+    }
+
+    private void updateRealLocationButton() {
+        if (realLocationButton == null) {
+            return;
+        }
+        if (fetchingRealLocation) {
+            realLocationButton.setText("正在获取真实位置…");
+            realLocationButton.setAlpha(0.7f);
+            realLocationButton.setClickable(false);
+        } else {
+            realLocationButton.setText("获取当前真实位置");
+            realLocationButton.setClickable(true);
+            realLocationButton.setAlpha(MockLocationService.getState().active ? 0.5f : 1f);
+        }
+    }
+
+    private void cancelRealLocationFetch() {
+        if (realLocationFetcher != null) {
+            realLocationFetcher.cancel();
+        }
+        if (fetchingRealLocation) {
+            fetchingRealLocation = false;
+            updateRealLocationButton();
+        }
+    }
+
+    private void openLocationSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+        } catch (ActivityNotFoundException | SecurityException e) {
+            toast("无法打开位置信息设置，请手动在系统设置中开启定位", Toast.LENGTH_LONG);
+        }
+    }
+
     private void openOsmCopyright() {
         try {
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.openstreetmap.org/copyright")));
@@ -1198,6 +1330,9 @@ public final class MainActivity extends Activity {
     }
 
     private void renderActive(SessionState state) {
+        if (fetchingRealLocation) {
+            cancelRealLocationFetch();
+        }
         boolean newlyActive = !renderedActive;
         String key = controlKey(state);
         if (!renderedActive || !key.equals(lastControlKey)) {
@@ -1209,6 +1344,7 @@ public final class MainActivity extends Activity {
                     state.paused ? Ui.AMBER : Ui.ACCENT,
                     state.paused ? 0xFF3A2C0E : 0xFF0D3B3A);
             pauseButton.setText(state.paused ? "继续" : "暂停");
+            updateRealLocationButton();
         }
         latValue.setText(formatCoordinate(state.latitude));
         lonValue.setText(formatCoordinate(state.longitude));
@@ -1233,6 +1369,7 @@ public final class MainActivity extends Activity {
         pauseButton.setText("暂停");
         paintPill("● 待机", Ui.MUTED, Ui.SURFACE_ALT);
         telemetry.setTextColor(Ui.MUTED);
+        updateRealLocationButton();
         refreshPreview();
     }
 
@@ -1312,6 +1449,8 @@ public final class MainActivity extends Activity {
         }
         persistDraft();
         lastShownError = null;
+        cancelRealLocationFetch();
+        updateRealLocationButton();
         mapView.focusOn(new GeoPoint(config.latitude, config.longitude), Math.max(mapView.getZoom(), 15f));
         Intent intent = new Intent(this, MockLocationService.class).setAction(MockLocationService.ACTION_START);
         intent.putExtra(MockLocationService.EXTRA_LAT, config.latitude);
