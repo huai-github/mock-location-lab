@@ -4,6 +4,7 @@ import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -16,11 +17,14 @@ import android.os.Looper;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputFilter;
+import android.text.InputType;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
@@ -52,13 +56,16 @@ public final class MainActivity extends Activity {
     private static final String KEY_ROUTE = "route";
     private static final int REQ_PERMISSIONS = 4101;
     private static final int MAX_WAYPOINTS = 24;
+    private static final int DEFAULT_INTERVAL_MS = 100;
     private static final int MIN_INTERVAL_MS = 100;
     private static final int MAX_INTERVAL_MS = 10_000;
 
     private static final String[] PRESET_LABELS = {
-            "北京 · 天安门", "上海 · 人民广场", "深圳 · 市民中心", "成都 · 天府广场", "杭州 · 西湖"
+            "济南 · 浪潮产业园M01楼", "北京 · 天安门", "上海 · 人民广场", "深圳 · 市民中心",
+            "成都 · 天府广场", "杭州 · 西湖"
     };
     private static final double[][] PRESET_COORDS = {
+            {DefaultLocations.WAVE_LAT, DefaultLocations.WAVE_LON},
             {39.908722, 116.397499},
             {31.230416, 121.473701},
             {22.543099, 114.057868},
@@ -86,7 +93,7 @@ public final class MainActivity extends Activity {
     private double draftLon = 116.397499;
     private double draftAltitude = 50.0;
     private double draftAccuracy = 5.0;
-    private int draftIntervalMs = 1000;
+    private int draftIntervalMs = DEFAULT_INTERVAL_MS;
     private final List<GeoPoint> draftRoute = new ArrayList<>();
 
     private boolean renderedActive = false;
@@ -99,6 +106,11 @@ public final class MainActivity extends Activity {
     private TextView latValue;
     private TextView lonValue;
     private TrajectoryMapView mapView;
+    private EditText mapSearchInput;
+    private LinearLayout searchResultsBox;
+    private PlaceSearchService placeSearchService;
+    private final List<SearchResult> searchResults = new ArrayList<>();
+    private int searchGeneration = 0;
     private ProgressBar routeProgress;
     private LinearLayout favoritesBox;
     private TextView favoriteCount;
@@ -179,6 +191,7 @@ public final class MainActivity extends Activity {
         prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         favoriteStore = new FavoriteStore(this);
         favorites.addAll(favoriteStore.load());
+        placeSearchService = new PlaceSearchService();
         buildUi();
         loadDraft();
         applyDraftToInputs();
@@ -213,6 +226,9 @@ public final class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         uiHandler.removeCallbacks(uiPoll);
+        if (placeSearchService != null) {
+            placeSearchService.shutdown();
+        }
         super.onDestroy();
     }
 
@@ -337,6 +353,46 @@ public final class MainActivity extends Activity {
         header.addView(statusPill);
         card.addView(header, Ui.fillWrap());
 
+        LinearLayout searchRow = Ui.horizontal(this);
+        mapSearchInput = new EditText(this);
+        mapSearchInput.setHint("搜索地点，例如：浪潮产业园、泉城广场");
+        mapSearchInput.setTextSize(13.5f);
+        mapSearchInput.setTextColor(Ui.TEXT);
+        mapSearchInput.setHintTextColor(Ui.DIM);
+        mapSearchInput.setTypeface(Ui.REGULAR);
+        mapSearchInput.setSingleLine(true);
+        mapSearchInput.setGravity(Gravity.CENTER_VERTICAL);
+        mapSearchInput.setBackground(Ui.stroked(this, Ui.FIELD, Ui.BORDER, 12, 1));
+        mapSearchInput.setPadding(dp(13), 0, dp(13), 0);
+        mapSearchInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        mapSearchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        mapSearchInput.setContentDescription("地图地点搜索框");
+        mapSearchInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH
+                    || (event != null && event.getKeyCode() == android.view.KeyEvent.KEYCODE_ENTER
+                    && event.getAction() == android.view.KeyEvent.ACTION_DOWN)) {
+                performMapSearch();
+                return true;
+            }
+            return false;
+        });
+        searchRow.addView(mapSearchInput, Ui.withMargins(Ui.lp(0, dp(46), 1f), 0, 0, 0, 0));
+        TextView searchButton = Ui.clickableText(this, "搜索", 13f, Ui.ACCENT_INK, Ui.BOLD, Gravity.CENTER);
+        searchButton.setPadding(dp(14), 0, dp(14), 0);
+        searchButton.setBackground(Ui.ripple(this,
+                Ui.gradient(this, new int[]{0xFF2DD4BF, 0xFF5EEAD4}, 12), 12, 0x66FFFFFF));
+        searchButton.setContentDescription("搜索地图地点");
+        searchButton.setOnClickListener(v -> performMapSearch());
+        searchRow.addView(searchButton, Ui.withMargins(Ui.lp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(46)),
+                dp(8), 0, 0, 0));
+        card.addView(searchRow, Ui.withMargins(Ui.fillWrap(), 0, dp(13), 0, 0));
+
+        searchResultsBox = Ui.vertical(this);
+        searchResultsBox.setBackground(Ui.stroked(this, 0xFF0D1B2D, 0xFF223A53, 14, 1));
+        searchResultsBox.setPadding(dp(6), dp(6), dp(6), dp(6));
+        searchResultsBox.setVisibility(View.GONE);
+        card.addView(searchResultsBox, Ui.withMargins(Ui.fillWrap(), 0, dp(8), 0, 0));
+
         FrameLayout mapFrame = new FrameLayout(this);
         mapView = new TrajectoryMapView(this);
         mapView.setOnPointSelectedListener(this::onMapPointSelected);
@@ -412,10 +468,232 @@ public final class MainActivity extends Activity {
 
     private TextView makeMapControl(String label, float sizeSp, int color, String description) {
         TextView button = Ui.clickableText(this, label, sizeSp, color, Ui.MEDIUM, Gravity.CENTER);
-        button.setBackground(Ui.stroked(this, 0xE60B1D30, Ui.withAlpha(Ui.TEXT, 80), 11, 1));
+        button.setBackground(Ui.ripple(this,
+                Ui.stroked(this, 0xE60B1D30, Ui.withAlpha(Ui.TEXT, 80), 11, 1), 11, Ui.withAlpha(Ui.ACCENT, 90)));
         button.setElevation(dp(2));
         button.setContentDescription(description);
         return button;
+    }
+
+    // ------------------------------------------------------------------ Map place search
+
+    private void performMapSearch() {
+        if (mapSearchInput == null || placeSearchService == null) {
+            return;
+        }
+        final String query = mapSearchInput.getText().toString().trim();
+        if (query.isEmpty()) {
+            toast("请输入要搜索的地点名称或关键字", Toast.LENGTH_SHORT);
+            mapSearchInput.requestFocus();
+            return;
+        }
+        hideSearchKeyboard();
+        final int generation = ++searchGeneration;
+        final GeoPoint directCoordinate = parseCoordinateQuery(query);
+        searchResults.clear();
+        searchResults.addAll(findLocalSearchResults(query, directCoordinate));
+        if (directCoordinate != null) {
+            renderSearchResults("已识别为经纬度坐标 · 点击结果即可定位", Ui.DIM);
+            return;
+        }
+        renderSearchResults(searchResults.isEmpty()
+                ? "正在搜索在线地点…" : "已找到本地匹配，正在搜索更多在线结果…", Ui.ACCENT);
+        GeoPoint bias = mapView.getViewCenter();
+        placeSearchService.search(query, bias.latitude, bias.longitude, (online, error) -> {
+            if (generation != searchGeneration || isFinishing() || isDestroyed()) {
+                return;
+            }
+            if (error != null) {
+                if (searchResults.isEmpty()) {
+                    renderSearchResults("搜索失败：" + error + "。也可直接输入经纬度或选用常用地点。", Ui.AMBER);
+                } else {
+                    renderSearchResults("在线搜索暂不可用，已显示本地匹配结果", Ui.AMBER);
+                }
+                return;
+            }
+            for (SearchResult item : online) {
+                if (searchResults.size() >= 8) {
+                    break;
+                }
+                // Avoid showing the same physical place twice when a local
+                // favorite/preset is also present in OpenStreetMap.
+                if (!containsNearby(searchResults, item.latitude, item.longitude, 2e-4)) {
+                    searchResults.add(item);
+                }
+            }
+            if (searchResults.isEmpty()) {
+                renderSearchResults("未找到相关地点，可尝试更具体的关键字，或直接输入经纬度", Ui.MUTED);
+            } else if (online.isEmpty()) {
+                renderSearchResults("已显示本地匹配结果 · 点击结果即可选点", Ui.DIM);
+            } else {
+                renderSearchResults(String.format(Locale.US, "共 %d 个结果 · 点击结果即可选点", searchResults.size()), Ui.DIM);
+            }
+        });
+    }
+
+    List<SearchResult> findLocalSearchResults(String query, GeoPoint directCoordinate) {
+        List<SearchResult> found = new ArrayList<>();
+        if (directCoordinate != null) {
+            found.add(new SearchResult(
+                    String.format(Locale.US, "坐标 %.6f, %.6f", directCoordinate.latitude, directCoordinate.longitude),
+                    "", directCoordinate.latitude, directCoordinate.longitude, "直接输入坐标"));
+            return found;
+        }
+        String needle = normalizeSearchText(query);
+        if (needle.isEmpty()) {
+            return found;
+        }
+        for (FavoritePlace place : favorites) {
+            if (normalizeSearchText(place.name).contains(needle)
+                    && !containsNearby(found, place.latitude, place.longitude, 5e-6)) {
+                found.add(new SearchResult(place.name, "", place.latitude, place.longitude, "常用地点"));
+                if (found.size() >= 8) {
+                    return found;
+                }
+            }
+        }
+        for (int i = 0; i < PRESET_LABELS.length; i++) {
+            if (normalizeSearchText(PRESET_LABELS[i]).contains(needle)
+                    && !containsNearby(found, PRESET_COORDS[i][0], PRESET_COORDS[i][1], 5e-6)) {
+                found.add(new SearchResult(PRESET_LABELS[i], "", PRESET_COORDS[i][0], PRESET_COORDS[i][1],
+                        "快速选择坐标"));
+                if (found.size() >= 8) {
+                    break;
+                }
+            }
+        }
+        return found;
+    }
+
+    private static String normalizeSearchText(String text) {
+        StringBuilder builder = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (Character.isWhitespace(c) || c == '·' || c == '•' || c == '-' || c == '_') {
+                continue;
+            }
+            builder.append(Character.toLowerCase(c));
+        }
+        return builder.toString();
+    }
+
+    private static GeoPoint parseCoordinateQuery(String query) {
+        if (query == null) {
+            return null;
+        }
+        String normalized = query.trim().replace('，', ',').replace('；', ',').replace(';', ',');
+        String[] parts = normalized.split("\\s*,\\s*|\\s+");
+        if (parts.length != 2) {
+            return null;
+        }
+        Double latitude = parseLooseDouble(parts[0]);
+        Double longitude = parseLooseDouble(parts[1]);
+        if (latitude == null || longitude == null
+                || latitude < -90.0 || latitude > 90.0 || longitude < -180.0 || longitude > 180.0) {
+            return null;
+        }
+        return new GeoPoint(latitude, longitude);
+    }
+
+    private static boolean containsNearby(List<SearchResult> results, double latitude, double longitude, double tolerance) {
+        for (SearchResult item : results) {
+            if (Math.abs(item.latitude - latitude) <= tolerance
+                    && Math.abs(item.longitude - longitude) <= tolerance) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void renderSearchResults(String footer, int footerColor) {
+        if (searchResultsBox == null) {
+            return;
+        }
+        searchResultsBox.removeAllViews();
+        if (searchResults.isEmpty() && footer == null) {
+            searchResultsBox.setVisibility(View.GONE);
+            return;
+        }
+        searchResultsBox.setVisibility(View.VISIBLE);
+        for (int i = 0; i < searchResults.size(); i++) {
+            final int index = i;
+            SearchResult result = searchResults.get(i);
+            LinearLayout row = Ui.vertical(this);
+            row.setClickable(true);
+            row.setFocusable(true);
+            row.setContentDescription("搜索结果：" + result.name);
+            row.setPadding(dp(10), dp(8), dp(10), dp(8));
+            row.setBackground(Ui.ripple(this,
+                    Ui.rounded(this, i == 0 ? 0x122DD4BF : 0x00000000, 11), 11, Ui.withAlpha(Ui.ACCENT, 60)));
+            row.setOnClickListener(v -> onSearchResultSelected(index));
+
+            LinearLayout titleRow = Ui.horizontal(this);
+            TextView dot = Ui.text(this, "●", 7f, Ui.ACCENT, Ui.REGULAR);
+            dot.setGravity(Gravity.CENTER);
+            titleRow.addView(dot, Ui.lp(dp(14), dp(18)));
+            TextView name = Ui.text(this, result.name, 13.5f, Ui.TEXT, Ui.MEDIUM);
+            titleRow.addView(name, Ui.withMargins(Ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                    dp(7), 0, 0, 0));
+            row.addView(titleRow, Ui.fillWrap());
+            if (!result.address.isEmpty()) {
+                TextView address = Ui.text(this, result.address, 11f, Ui.MUTED, Ui.REGULAR);
+                address.setMaxLines(2);
+                row.addView(address, Ui.withMargins(Ui.fillWrap(), dp(21), dp(3), 0, 0));
+            }
+            String meta = String.format(Locale.US, "%.6f, %.6f", result.latitude, result.longitude);
+            if (!result.source.isEmpty()) {
+                meta += " · " + result.source;
+            }
+            TextView metaView = Ui.text(this, meta, 10f, Ui.DIM, Ui.MONO);
+            row.addView(metaView, Ui.withMargins(Ui.fillWrap(), dp(21), dp(3), 0, 0));
+            searchResultsBox.addView(row, Ui.withMargins(Ui.fillWrap(), 0, 0, 0, dp(1)));
+        }
+        if (footer != null) {
+            TextView footerView = Ui.text(this, footer, 11f, footerColor, Ui.REGULAR);
+            footerView.setPadding(dp(10), dp(8), dp(10), dp(6));
+            searchResultsBox.addView(footerView, Ui.fillWrap());
+        }
+    }
+
+    private void onSearchResultSelected(int index) {
+        if (index < 0 || index >= searchResults.size()) {
+            return;
+        }
+        SearchResult result = searchResults.get(index);
+        searchGeneration++;
+        searchResults.clear();
+        if (searchResultsBox != null) {
+            searchResultsBox.removeAllViews();
+            searchResultsBox.setVisibility(View.GONE);
+        }
+        mapSearchInput.setText(result.name);
+        mapSearchInput.clearFocus();
+        hideSearchKeyboard();
+        draftLat = result.latitude;
+        draftLon = result.longitude;
+        syncingFields = true;
+        latInput.setText(String.format(Locale.US, "%.6f", draftLat));
+        lonInput.setText(String.format(Locale.US, "%.6f", draftLon));
+        syncingFields = false;
+        latInput.setError(null);
+        lonInput.setError(null);
+        if (MockLocationService.getState().active) {
+            toast("已选取搜索结果“" + result.name + "”，点击底部“更新”后生效", Toast.LENGTH_SHORT);
+            return;
+        }
+        refreshPreview();
+        mapView.focusOn(result.point(), Math.max(mapView.getZoom(), 16f));
+        toast("已定位到：" + result.name, Toast.LENGTH_SHORT);
+    }
+
+    private void hideSearchKeyboard() {
+        if (mapSearchInput == null) {
+            return;
+        }
+        InputMethodManager manager = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (manager != null) {
+            manager.hideSoftInputFromWindow(mapSearchInput.getWindowToken(), 0);
+        }
     }
 
     private LinearLayout buildFavoritesCard() {
@@ -735,7 +1013,7 @@ public final class MainActivity extends Activity {
 
         altitudeInput = Ui.numberField(this, "50", true, true);
         accuracyInput = Ui.numberField(this, "5", true, false);
-        intervalInput = Ui.numberField(this, "1000", false, false);
+        intervalInput = Ui.numberField(this, String.valueOf(DEFAULT_INTERVAL_MS), false, false);
         intervalInput.setTypeface(Ui.MONO);
         LinearLayout paramsRow = Ui.horizontal(this);
         paramsRow.setGravity(Gravity.TOP);
@@ -890,7 +1168,8 @@ public final class MainActivity extends Activity {
                 ViewGroup.LayoutParams.WRAP_CONTENT), 0, dp(12), 0, 0));
 
         startButton = Ui.clickableText(this, "开始模拟定位", 16f, Ui.ACCENT_INK, Ui.BOLD, Gravity.CENTER);
-        startButton.setBackground(Ui.gradient(this, new int[]{0xFF2DD4BF, 0xFF5EEAD4}, 18));
+        startButton.setBackground(Ui.ripple(this,
+                Ui.gradient(this, new int[]{0xFF2DD4BF, 0xFF5EEAD4}, 18), 18, 0x66FFFFFF));
         startButton.setElevation(dp(2));
         startButton.setOnClickListener(v -> onStartClicked());
         slot.addView(startButton, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(56)));
@@ -923,7 +1202,8 @@ public final class MainActivity extends Activity {
 
     private TextView makeDockButton(String text, int textColor, int fill, int stroke) {
         TextView button = Ui.clickableText(this, text, 14f, textColor, Ui.MEDIUM, Gravity.CENTER);
-        button.setBackground(Ui.stroked(this, fill, stroke, 16, 1.5f));
+        button.setBackground(Ui.ripple(this,
+                Ui.stroked(this, fill, stroke, 16, 1.5f), 16, Ui.withAlpha(textColor, 110)));
         return button;
     }
 
@@ -944,9 +1224,9 @@ public final class MainActivity extends Activity {
         draftLon = parseDouble(prefs.getString(KEY_LON, null), 116.397499, -180.0, 180.0);
         draftAltitude = parseDouble(prefs.getString(KEY_ALT, null), 50.0, -500.0, 12_000.0);
         draftAccuracy = parseDouble(prefs.getString(KEY_ACC, null), 5.0, 0.000001, 10_000.0);
-        int loadedInterval = parseInt(prefs.getString(KEY_INTERVAL, null), 1000);
+        int loadedInterval = parseInt(prefs.getString(KEY_INTERVAL, null), DEFAULT_INTERVAL_MS);
         draftIntervalMs = loadedInterval >= MIN_INTERVAL_MS && loadedInterval <= MAX_INTERVAL_MS
-                ? loadedInterval : 1000;
+                ? loadedInterval : DEFAULT_INTERVAL_MS;
         draftRoute.clear();
         String encoded = prefs.getString(KEY_ROUTE, "");
         if (encoded != null && !encoded.isEmpty()) {

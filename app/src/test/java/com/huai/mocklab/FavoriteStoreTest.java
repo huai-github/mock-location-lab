@@ -25,7 +25,11 @@ public class FavoriteStoreTest {
     public void savedPlacesRoundTripInOrderAndSurviveNewStoreInstance() {
         Context context = RuntimeEnvironment.getApplication();
         FavoriteStore store = new FavoriteStore(context);
-        assertTrue(store.load().isEmpty());
+        List<FavoritePlace> initial = store.load();
+        assertEquals(1, initial.size());
+        assertEquals("浪潮产业园M01楼", initial.get(0).name);
+        assertEquals(36.687853, initial.get(0).latitude, 0.0);
+        assertEquals(117.269474, initial.get(0).longitude, 0.0);
 
         List<FavoritePlace> input = Arrays.asList(
                 new FavoritePlace("  家  ", 39.908722, 116.397499),
@@ -42,6 +46,33 @@ public class FavoriteStoreTest {
         assertEquals(121.473701, loaded.get(1).longitude, 0.0);
         assertEquals("测试点 A", loaded.get(2).name);
         assertEquals(-33.8688, loaded.get(2).latitude, 0.0);
+    }
+
+    @Test
+    public void defaultWaveFavoriteSeedsLegacyInstallsOnceAndCanBeDeleted() {
+        Context context = RuntimeEnvironment.getApplication();
+        SharedPreferences preferences = context.getSharedPreferences("mocklab_favorites_v1", Context.MODE_PRIVATE);
+        // Simulate a list saved by 1.1.0: it has no defaults_seeded_v1 marker.
+        preferences.edit().clear()
+                .putInt("count", 1)
+                .putString("name_0", "旧收藏")
+                .putString("lat_0", "30.0")
+                .putString("lon_0", "120.0")
+                .commit();
+        FavoriteStore store = new FavoriteStore(context);
+        List<FavoritePlace> migrated = store.load();
+        assertEquals(2, migrated.size());
+        assertEquals(DefaultLocations.WAVE_NAME, migrated.get(0).name);
+        assertEquals(DefaultLocations.WAVE_LAT, migrated.get(0).latitude, 0.0);
+        assertEquals(DefaultLocations.WAVE_LON, migrated.get(0).longitude, 0.0);
+        assertEquals("旧收藏", migrated.get(1).name);
+        // A second load must not add it again.
+        assertEquals(2, new FavoriteStore(context).load().size());
+        // If the user deletes the built-in entry it stays deleted.
+        store.save(Collections.singletonList(new FavoritePlace("旧收藏", 30.0, 120.0)));
+        List<FavoritePlace> afterDelete = new FavoriteStore(context).load();
+        assertEquals(1, afterDelete.size());
+        assertEquals("旧收藏", afterDelete.get(0).name);
     }
 
     @Test
@@ -77,6 +108,7 @@ public class FavoriteStoreTest {
         Context context = RuntimeEnvironment.getApplication();
         SharedPreferences preferences = context.getSharedPreferences("mocklab_favorites_v1", Context.MODE_PRIVATE);
         preferences.edit().clear()
+                .putBoolean("defaults_seeded_v1", true)
                 .putInt("count", 4)
                 .putString("name_0", "有效地点")
                 .putString("lat_0", "39.9")
@@ -94,7 +126,7 @@ public class FavoriteStoreTest {
         assertEquals(1, loaded.size());
         assertEquals("有效地点", loaded.get(0).name);
 
-        preferences.edit().clear().putInt("count", -7).commit();
+        preferences.edit().clear().putBoolean("defaults_seeded_v1", true).putInt("count", -7).commit();
         assertTrue(new FavoriteStore(context).load().isEmpty());
     }
 

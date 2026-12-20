@@ -1,8 +1,11 @@
 package com.huai.mocklab;
 
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.graphics.Typeface;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -60,6 +63,15 @@ final class Ui {
         drawable.setShape(GradientDrawable.RECTANGLE);
         drawable.setCornerRadius(dp(context, radiusDp));
         return drawable;
+    }
+
+    /** Wraps a rounded background with a bounded, Material-style ripple response to touch. */
+    static RippleDrawable ripple(Context context, Drawable content, float radiusDp, int rippleColor) {
+        GradientDrawable mask = new GradientDrawable();
+        mask.setShape(GradientDrawable.RECTANGLE);
+        mask.setColor(0xFFFFFFFF);
+        mask.setCornerRadius(dp(context, radiusDp));
+        return new RippleDrawable(ColorStateList.valueOf(rippleColor), content, mask);
     }
 
     static TextView text(Context context, CharSequence value, float sizeSp, int color, Typeface typeface) {

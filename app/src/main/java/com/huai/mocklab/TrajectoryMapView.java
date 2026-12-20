@@ -155,6 +155,11 @@ public final class TrajectoryMapView extends View implements TileRepository.Call
         return zoom;
     }
 
+    /** Geographic coordinate at the centre of the current viewport. */
+    public GeoPoint getViewCenter() {
+        return new GeoPoint(WebMercator.clampLatitude(centerLat), WebMercator.wrapLongitude(centerLon));
+    }
+
     /** Moves the viewport to a coordinate at the requested zoom. */
     public void focusOn(GeoPoint point, float targetZoom) {
         if (point == null) {

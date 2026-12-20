@@ -133,7 +133,7 @@ public final class MockLocationService extends Service {
             altitudeMeters = requireFinite(intent, EXTRA_ALTITUDE, "海拔");
             accuracyMeters = requireFinite(intent, EXTRA_ACCURACY, "定位精度");
             configuredSpeedMps = intent.getDoubleExtra(EXTRA_SPEED_MPS, 0.0);
-            intervalMs = intent.getIntExtra(EXTRA_INTERVAL_MS, 1000);
+            intervalMs = intent.getIntExtra(EXTRA_INTERVAL_MS, 100);
             routeMode = intent.getBooleanExtra(EXTRA_ROUTE_MODE, false);
             loop = intent.getBooleanExtra(EXTRA_LOOP, false);
 

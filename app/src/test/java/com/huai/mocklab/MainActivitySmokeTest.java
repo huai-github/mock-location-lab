@@ -5,6 +5,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
 import android.app.AlertDialog;
+import android.graphics.drawable.RippleDrawable;
 import android.os.Looper;
 import android.view.View;
 import android.view.ViewGroup;
@@ -38,6 +39,8 @@ public class MainActivitySmokeTest {
         assertNotNull(findExact(decor, "虚拟定位测试台"));
         assertNotNull(findExact(decor, "运行前检查"));
         assertNotNull(findExact(decor, "地图选点"));
+        assertNotNull(findExact(decor, "济南 · 浪潮产业园M01楼"));
+        assertNotNull(findExact(decor, "浪潮产业园M01楼"));
         assertNotNull(findExact(decor, "常用地点"));
         assertNotNull(findExact(decor, "＋ 保存当前点"));
         assertNotNull(findExact(decor, "定位到输入坐标"));
@@ -48,18 +51,26 @@ public class MainActivitySmokeTest {
         assertNotNull(start);
         assertEquals(View.VISIBLE, start.getVisibility());
         assertTrue(start.isClickable());
+        assertTrue(start.getBackground() instanceof RippleDrawable);
 
         TextView pause = findExact(decor, "暂停");
         assertNotNull(pause);
         assertTrue(pause.getParent() instanceof View);
         assertEquals(View.GONE, ((View) pause.getParent()).getVisibility());
+        assertTrue(pause.getBackground() instanceof RippleDrawable);
+        TextView update = findExact(decor, "更新");
+        TextView stop = findExact(decor, "停止");
+        assertNotNull(update);
+        assertNotNull(stop);
+        assertTrue(update.getBackground() instanceof RippleDrawable);
+        assertTrue(stop.getBackground() instanceof RippleDrawable);
 
         // Defaults are rendered into the six editable fields.
         assertNotNull(findExact(decor, "39.908722"));
         assertNotNull(findExact(decor, "116.397499"));
         assertNotNull(findExact(decor, "50"));
         assertNotNull(findExact(decor, "5"));
-        assertNotNull(findExact(decor, "1000"));
+        assertNotNull(findExact(decor, "100"));
         assertNotNull(findExact(decor, "5.0"));
 
         controller.pause().stop().destroy();
@@ -70,6 +81,15 @@ public class MainActivitySmokeTest {
         ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup();
         MainActivity activity = controller.get();
         View decor = activity.getWindow().getDecorView();
+
+        // Fresh installs start with the built-in favorite; remove it first so
+        // this test can exercise the complete add/update/delete flow.
+        TextView removeBuiltIn = findExact(decor, "删除");
+        assertNotNull(removeBuiltIn);
+        removeBuiltIn.performClick();
+        idleMainLooper();
+        assertTrue(new FavoriteStore(activity).load().isEmpty());
+        assertNotNull(findByFragment(decor, "还没有保存的地点"));
 
         EditText latField = (EditText) findExact(decor, "39.908722");
         EditText lonField = (EditText) findExact(decor, "116.397499");
@@ -134,6 +154,41 @@ public class MainActivitySmokeTest {
         idleMainLooper();
         assertTrue(new FavoriteStore(activity).load().isEmpty());
         assertNotNull(findByFragment(decor, "还没有保存的地点"));
+
+        controller.pause().stop().destroy();
+    }
+
+    @Test
+    public void mapSearchFindsBuiltInPlaceAndAcceptsCoordinateInput() {
+        ActivityController<MainActivity> controller = Robolectric.buildActivity(MainActivity.class).setup();
+        MainActivity activity = controller.get();
+        View decor = activity.getWindow().getDecorView();
+
+        List<SearchResult> local = activity.findLocalSearchResults("浪潮", null);
+        assertEquals(1, local.size());
+        assertEquals("浪潮产业园M01楼", local.get(0).name);
+        assertEquals(36.687853, local.get(0).latitude, 0.0);
+        assertEquals(117.269474, local.get(0).longitude, 0.0);
+        assertEquals("常用地点", local.get(0).source);
+        assertEquals(1, activity.findLocalSearchResults("m01楼", null).size());
+        assertTrue(activity.findLocalSearchResults("不存在的测试地点", null).isEmpty());
+
+        EditText searchInput = (EditText) findByDescription(decor, "地图地点搜索框");
+        View searchButton = findByDescription(decor, "搜索地图地点");
+        assertNotNull(searchInput);
+        assertNotNull(searchButton);
+        searchInput.setText("36.687853，117.269474");
+        searchButton.performClick();
+        idleMainLooper();
+
+        View resultRow = findByDescription(decor, "搜索结果：坐标 36.687853, 117.269474");
+        assertNotNull(resultRow);
+        resultRow.performClick();
+        idleMainLooper();
+
+        assertEquals("坐标 36.687853, 117.269474", searchInput.getText().toString());
+        assertEquals("36.687853", ((EditText) findExact(decor, "36.687853")).getText().toString());
+        assertEquals("117.269474", ((EditText) findExact(decor, "117.269474")).getText().toString());
 
         controller.pause().stop().destroy();
     }
@@ -208,6 +263,22 @@ public class MainActivitySmokeTest {
             ViewGroup group = (ViewGroup) view;
             for (int i = 0; i < group.getChildCount(); i++) {
                 EditText found = findFirstEditText(group.getChildAt(i));
+                if (found != null) {
+                    return found;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static View findByDescription(View view, String description) {
+        if (description.equals(view.getContentDescription())) {
+            return view;
+        }
+        if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) {
+                View found = findByDescription(group.getChildAt(i), description);
                 if (found != null) {
                     return found;
                 }

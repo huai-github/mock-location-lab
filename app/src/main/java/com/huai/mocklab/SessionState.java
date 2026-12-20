@@ -53,11 +53,11 @@ public final class SessionState {
 
     public static SessionState idle() {
         return new SessionState(false, false, false, false, false,
-                0, 0, 0, 0, 0, 0, 0, 0, 1000, 0, 0, null, Collections.emptyList());
+                0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, null, Collections.emptyList());
     }
 
     public static SessionState error(String message) {
         return new SessionState(false, false, false, false, false,
-                0, 0, 0, 0, 0, 0, 0, 0, 1000, 0, 0, message, Collections.emptyList());
+                0, 0, 0, 0, 0, 0, 0, 0, 100, 0, 0, message, Collections.emptyList());
     }
 }

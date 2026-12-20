@@ -11,6 +11,7 @@ public final class FavoriteStore {
     public static final int MAX_FAVORITES = 50;
     private static final String PREFS_NAME = "mocklab_favorites_v1";
     private static final String KEY_COUNT = "count";
+    private static final String KEY_DEFAULTS_SEEDED = "defaults_seeded_v1";
 
     private final SharedPreferences preferences;
 
@@ -24,7 +25,7 @@ public final class FavoriteStore {
         try {
             count = preferences.getInt(KEY_COUNT, 0);
         } catch (ClassCastException e) {
-            return result;
+            count = 0;
         }
         count = Math.max(0, Math.min(count, MAX_FAVORITES));
         for (int i = 0; i < count; i++) {
@@ -40,11 +41,35 @@ public final class FavoriteStore {
                 // Skip an invalid entry instead of breaking the whole list.
             }
         }
+        boolean defaultsSeeded;
+        try {
+            defaultsSeeded = preferences.getBoolean(KEY_DEFAULTS_SEEDED, false);
+        } catch (ClassCastException e) {
+            defaultsSeeded = false;
+        }
+        if (!defaultsSeeded) {
+            // One-time migration: existing installs also receive the built-in
+            // location. Afterwards the user is free to delete or rename it.
+            boolean present = false;
+            for (FavoritePlace place : result) {
+                if (place.name.equals(DefaultLocations.WAVE_NAME)
+                        && Math.abs(place.latitude - DefaultLocations.WAVE_LAT) < 1e-9
+                        && Math.abs(place.longitude - DefaultLocations.WAVE_LON) < 1e-9) {
+                    present = true;
+                    break;
+                }
+            }
+            if (!present) {
+                result.add(0, DefaultLocations.waveFavorite());
+            }
+            save(result);
+        }
         return result;
     }
 
     public void save(List<FavoritePlace> favorites) {
         SharedPreferences.Editor editor = preferences.edit().clear();
+        editor.putBoolean(KEY_DEFAULTS_SEEDED, true);
         int count = Math.min(favorites.size(), MAX_FAVORITES);
         editor.putInt(KEY_COUNT, count);
         for (int i = 0; i < count; i++) {
