@@ -41,6 +41,15 @@ public final class FavoriteStore {
                 // Skip an invalid entry instead of breaking the whole list.
             }
         }
+        boolean renamedBuiltIn = false;
+        for (int i = 0; i < result.size(); i++) {
+            FavoritePlace place = result.get(i);
+            if (DefaultLocations.isLegacyFavoriteNameAtDefault(place.name, place.latitude, place.longitude)) {
+                result.set(i, new FavoritePlace(DefaultLocations.FAVORITE_NAME,
+                        place.latitude, place.longitude));
+                renamedBuiltIn = true;
+            }
+        }
         boolean defaultsSeeded;
         try {
             defaultsSeeded = preferences.getBoolean(KEY_DEFAULTS_SEEDED, false);
@@ -52,16 +61,19 @@ public final class FavoriteStore {
             // location. Afterwards the user is free to delete or rename it.
             boolean present = false;
             for (FavoritePlace place : result) {
-                if (place.name.equals(DefaultLocations.WAVE_NAME)
-                        && Math.abs(place.latitude - DefaultLocations.WAVE_LAT) < 1e-9
-                        && Math.abs(place.longitude - DefaultLocations.WAVE_LON) < 1e-9) {
+                if (place.name.equals(DefaultLocations.FAVORITE_NAME)
+                        && Math.abs(place.latitude - DefaultLocations.FAVORITE_LAT) < 1e-9
+                        && Math.abs(place.longitude - DefaultLocations.FAVORITE_LON) < 1e-9) {
                     present = true;
                     break;
                 }
             }
             if (!present) {
-                result.add(0, DefaultLocations.waveFavorite());
+                result.add(0, DefaultLocations.favorite());
             }
+            save(result);
+        } else if (renamedBuiltIn) {
+            // Preserve the user's other saved places while applying the rename.
             save(result);
         }
         return result;

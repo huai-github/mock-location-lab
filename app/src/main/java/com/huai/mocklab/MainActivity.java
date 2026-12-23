@@ -52,13 +52,12 @@ public final class MainActivity extends Activity {
     private static final int DEFAULT_INTERVAL_MS = 100;
     private static final int MIN_INTERVAL_MS = 100;
     private static final int MAX_INTERVAL_MS = 10_000;
+    private static final String OFFSET_IDLE_HINT = "随机偏移：开始模拟时生成（不超过 50 m）";
 
     private static final String[] PRESET_LABELS = {
-            "济南 · 浪潮产业园M01楼", "北京 · 天安门", "上海 · 人民广场", "深圳 · 市民中心",
-            "成都 · 天府广场", "杭州 · 西湖"
+            "北京 · 天安门", "上海 · 人民广场", "深圳 · 市民中心", "成都 · 天府广场", "杭州 · 西湖"
     };
     private static final double[][] PRESET_COORDS = {
-            {DefaultLocations.WAVE_LAT, DefaultLocations.WAVE_LON},
             {39.908722, 116.397499},
             {31.230416, 121.473701},
             {22.543099, 114.057868},
@@ -84,6 +83,7 @@ public final class MainActivity extends Activity {
 
     private TextView statusPill;
     private TextView telemetry;
+    private TextView offsetView;
     private TextView latValue;
     private TextView lonValue;
     private PickerMapView mapView;
@@ -424,6 +424,11 @@ public final class MainActivity extends Activity {
 
         telemetry = Ui.text(this, "", 11.5f, Ui.MUTED, Ui.MONO);
         card.addView(telemetry, Ui.withMargins(Ui.fillWrap(), 0, dp(13), 0, 0));
+
+        offsetView = Ui.text(this, OFFSET_IDLE_HINT, 11.5f, Ui.MUTED, Ui.MONO);
+        offsetView.setBackground(Ui.rounded(this, 0xFF0D1B2D, 10));
+        offsetView.setPadding(dp(12), dp(9), dp(12), dp(9));
+        card.addView(offsetView, Ui.withMargins(Ui.fillWrap(), 0, dp(11), 0, 0));
 
         realLocationButton = Ui.clickableText(this, "获取当前真实位置", 13f, Ui.BLUE,
                 Ui.MEDIUM, Gravity.CENTER);
@@ -1354,10 +1359,11 @@ public final class MainActivity extends Activity {
         }
         mapView.setData(live, state.accuracyMeters);
         telemetry.setTextColor(0xFF9FDAD4);
-        String line1 = state.paused ? "定点保持 · 已暂停" : "定点保持 · 正在推送模拟位置";
+        String line1 = state.paused ? "已暂停 · 保持偏移后的实际位置" : "实际位置 = 当前选点 + 随机偏移";
         String line2 = String.format(Locale.US, "精度 ±%.1f m · 海拔 %.1f m · 间隔 %d ms",
                 state.accuracyMeters, state.altitudeMeters, state.intervalMs);
         telemetry.setText(line1 + "\n" + line2);
+        renderOffset(state);
     }
 
     private void renderIdle() {
@@ -1369,8 +1375,24 @@ public final class MainActivity extends Activity {
         pauseButton.setText("暂停");
         paintPill("● 待机", Ui.MUTED, Ui.SURFACE_ALT);
         telemetry.setTextColor(Ui.MUTED);
+        offsetView.setTextColor(Ui.MUTED);
+        if (!OFFSET_IDLE_HINT.contentEquals(offsetView.getText())) {
+            offsetView.setText(OFFSET_IDLE_HINT);
+        }
         updateRealLocationButton();
         refreshPreview();
+    }
+
+    private void renderOffset(SessionState state) {
+        double east = Math.abs(state.offsetEastMeters) < 0.005 ? 0.0 : state.offsetEastMeters;
+        double north = Math.abs(state.offsetNorthMeters) < 0.005 ? 0.0 : state.offsetNorthMeters;
+        String text = String.format(Locale.US,
+                "随机偏移 %.2f m · %s方向（上限 50 m）\n东向 %+.2f m · 北向 %+.2f m",
+                state.offsetMeters, RandomOffset.directionLabel(state.offsetBearingDegrees), east, north);
+        if (!text.contentEquals(offsetView.getText())) {
+            offsetView.setText(text);
+        }
+        offsetView.setTextColor(Ui.AMBER);
     }
 
     private void paintPill(String text, int textColor, int fill) {

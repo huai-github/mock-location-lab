@@ -16,6 +16,7 @@ import android.os.Looper;
 import android.os.SystemClock;
 
 import java.util.Locale;
+import java.util.Random;
 
 /**
  * Foreground service that keeps an official point-mode mock-location session
@@ -38,11 +39,10 @@ public final class MockLocationService extends Service {
     private static final int NOTIFICATION_ID = 4217;
     private static final int MIN_INTERVAL_MS = 100;
     private static final int MAX_INTERVAL_MS = 10_000;
-    private static final double MAX_TICK_SECONDS = 5.0;
-
     private static volatile SessionState snapshot = SessionState.idle();
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Random random = new Random();
     private final Runnable ticker = new Runnable() {
         @Override
         public void run() {
@@ -52,13 +52,13 @@ public final class MockLocationService extends Service {
 
     private NotificationManager notificationManager;
     private MockLocationController controller;
-    private GeoPoint fixedPoint;
+    private GeoPoint reportedPoint;
+    private RandomOffset currentOffset;
     private boolean sessionActive;
     private boolean paused;
     private double altitudeMeters;
     private double accuracyMeters;
     private int intervalMs;
-    private long lastTickRealtime;
     private int tickCount;
 
     /** Latest state; never null. */
@@ -130,12 +130,13 @@ public final class MockLocationService extends Service {
             if (!(altitudeMeters >= -500.0) || !(altitudeMeters <= 12_000.0)) {
                 throw new IllegalArgumentException("无效的海拔高度");
             }
-            fixedPoint = new GeoPoint(latitude, longitude);
+            GeoPoint selectedPoint = new GeoPoint(latitude, longitude);
+            currentOffset = RandomOffset.generate(random);
+            reportedPoint = currentOffset.applyTo(selectedPoint);
 
             controller = new MockLocationController(this);
             controller.start();
             sessionActive = true;
-            lastTickRealtime = SystemClock.elapsedRealtime();
             publish();
             if (!sessionActive) {
                 return;
@@ -153,7 +154,6 @@ public final class MockLocationService extends Service {
         if (!sessionActive || paused) {
             return;
         }
-        lastTickRealtime = SystemClock.elapsedRealtime();
         publish();
         if (!sessionActive) {
             return;
@@ -164,15 +164,16 @@ public final class MockLocationService extends Service {
     private void scheduleNextTick() {
         handler.removeCallbacks(ticker);
         if (sessionActive && !paused) {
-            // Point mode always reports the same coordinates, so only the
-            // requested refresh cadence matters (default 100 ms).
+            // One random offset is sampled at session start; every refresh in
+            // this session reports the selected point plus that same offset.
             handler.postDelayed(ticker, intervalMs);
         }
     }
 
     private void publish() {
-        GeoPoint point = fixedPoint;
-        if (point == null) {
+        GeoPoint point = reportedPoint;
+        RandomOffset offset = currentOffset;
+        if (point == null || offset == null) {
             fail("模拟位置尚未初始化");
             return;
         }
@@ -187,8 +188,8 @@ public final class MockLocationService extends Service {
         }
         tickCount++;
         snapshot = new SessionState(true, paused, point.latitude, point.longitude,
-                altitudeMeters, accuracyMeters, intervalMs, tickCount,
-                SystemClock.elapsedRealtime(), null);
+                altitudeMeters, accuracyMeters, intervalMs, tickCount, SystemClock.elapsedRealtime(),
+                offset.distanceMeters, offset.eastMeters, offset.northMeters, offset.bearingDegrees, null);
     }
 
     private void handlePause() {
@@ -208,7 +209,6 @@ public final class MockLocationService extends Service {
             return;
         }
         paused = false;
-        lastTickRealtime = SystemClock.elapsedRealtime();
         publish();
         if (!sessionActive) {
             return;
@@ -240,7 +240,8 @@ public final class MockLocationService extends Service {
             controller.stop();
             controller = null;
         }
-        fixedPoint = null;
+        reportedPoint = null;
+        currentOffset = null;
     }
 
     private void fail(String message) {
@@ -270,8 +271,8 @@ public final class MockLocationService extends Service {
             text = "点击“继续”恢复推送模拟位置";
         } else {
             title = "虚拟定位测试运行中";
-            text = String.format(Locale.US, "定点 · %.6f, %.6f · %d ms", snapshot.latitude, snapshot.longitude,
-                    snapshot.intervalMs);
+            text = String.format(Locale.US, "定点 · %.6f, %.6f · 随机偏移 %.1f m",
+                    snapshot.latitude, snapshot.longitude, snapshot.offsetMeters);
         }
         notificationManager.notify(NOTIFICATION_ID, buildNotification(title, text, paused));
     }

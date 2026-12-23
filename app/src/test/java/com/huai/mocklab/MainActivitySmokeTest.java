@@ -42,8 +42,10 @@ public class MainActivitySmokeTest {
         assertNotNull(findExact(decor, "虚拟定位测试台"));
         assertNotNull(findExact(decor, "运行前检查"));
         assertNotNull(findExact(decor, "地图选点"));
-        assertNotNull(findExact(decor, "济南 · 浪潮产业园M01楼"));
-        assertNotNull(findExact(decor, "浪潮产业园M01楼"));
+        assertNotNull(findExact(decor, "M01楼"));
+        assertNull(findExact(decor, "济南 · 浪潮产业园M01楼"));
+        assertNull(findExact(decor, "浪潮产业园M01楼"));
+        assertNotNull(findExact(decor, "随机偏移：开始模拟时生成（不超过 50 m）"));
         assertNotNull(findExact(decor, "常用地点"));
         assertNotNull(findExact(decor, "＋ 保存当前点"));
         assertNotNull(findExact(decor, "定位到输入坐标"));
@@ -176,13 +178,15 @@ public class MainActivitySmokeTest {
         MainActivity activity = controller.get();
         View decor = activity.getWindow().getDecorView();
 
-        List<SearchResult> local = activity.findLocalSearchResults("浪潮", null);
+        List<SearchResult> local = activity.findLocalSearchResults("m01楼", null);
         assertEquals(1, local.size());
-        assertEquals("浪潮产业园M01楼", local.get(0).name);
+        assertEquals("M01楼", local.get(0).name);
         assertEquals(36.687853, local.get(0).latitude, 0.0);
         assertEquals(117.269474, local.get(0).longitude, 0.0);
         assertEquals("常用地点", local.get(0).source);
-        assertEquals(1, activity.findLocalSearchResults("m01楼", null).size());
+        // The built-in place lives only in favorites, not in quick presets,
+        // so an old wave keyword no longer matches a local entry.
+        assertTrue(activity.findLocalSearchResults("浪潮", null).isEmpty());
         assertTrue(activity.findLocalSearchResults("不存在的测试地点", null).isEmpty());
 
         EditText searchInput = (EditText) findByDescription(decor, "地图地点搜索框");

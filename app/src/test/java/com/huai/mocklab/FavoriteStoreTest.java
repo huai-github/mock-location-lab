@@ -27,9 +27,9 @@ public class FavoriteStoreTest {
         FavoriteStore store = new FavoriteStore(context);
         List<FavoritePlace> initial = store.load();
         assertEquals(1, initial.size());
-        assertEquals("浪潮产业园M01楼", initial.get(0).name);
-        assertEquals(36.687853, initial.get(0).latitude, 0.0);
-        assertEquals(117.269474, initial.get(0).longitude, 0.0);
+        assertEquals(DefaultLocations.FAVORITE_NAME, initial.get(0).name);
+        assertEquals(DefaultLocations.FAVORITE_LAT, initial.get(0).latitude, 0.0);
+        assertEquals(DefaultLocations.FAVORITE_LON, initial.get(0).longitude, 0.0);
 
         List<FavoritePlace> input = Arrays.asList(
                 new FavoritePlace("  家  ", 39.908722, 116.397499),
@@ -49,7 +49,7 @@ public class FavoriteStoreTest {
     }
 
     @Test
-    public void defaultWaveFavoriteSeedsLegacyInstallsOnceAndCanBeDeleted() {
+    public void defaultM01FavoriteSeedsLegacyInstallsOnceAndCanBeDeleted() {
         Context context = RuntimeEnvironment.getApplication();
         SharedPreferences preferences = context.getSharedPreferences("mocklab_favorites_v1", Context.MODE_PRIVATE);
         // Simulate a list saved by 1.1.0: it has no defaults_seeded_v1 marker.
@@ -62,9 +62,9 @@ public class FavoriteStoreTest {
         FavoriteStore store = new FavoriteStore(context);
         List<FavoritePlace> migrated = store.load();
         assertEquals(2, migrated.size());
-        assertEquals(DefaultLocations.WAVE_NAME, migrated.get(0).name);
-        assertEquals(DefaultLocations.WAVE_LAT, migrated.get(0).latitude, 0.0);
-        assertEquals(DefaultLocations.WAVE_LON, migrated.get(0).longitude, 0.0);
+        assertEquals("M01楼", migrated.get(0).name);
+        assertEquals(DefaultLocations.FAVORITE_LAT, migrated.get(0).latitude, 0.0);
+        assertEquals(DefaultLocations.FAVORITE_LON, migrated.get(0).longitude, 0.0);
         assertEquals("旧收藏", migrated.get(1).name);
         // A second load must not add it again.
         assertEquals(2, new FavoriteStore(context).load().size());
@@ -73,6 +73,46 @@ public class FavoriteStoreTest {
         List<FavoritePlace> afterDelete = new FavoriteStore(context).load();
         assertEquals(1, afterDelete.size());
         assertEquals("旧收藏", afterDelete.get(0).name);
+    }
+
+    @Test
+    public void legacyWaveFavoriteAtBuiltInCoordinatesIsRenamedToM01() {
+        Context context = RuntimeEnvironment.getApplication();
+        SharedPreferences preferences = context.getSharedPreferences("mocklab_favorites_v1", Context.MODE_PRIVATE);
+        preferences.edit().clear()
+                .putBoolean("defaults_seeded_v1", true)
+                .putInt("count", 2)
+                .putString("name_0", "浪潮产业园M01楼")
+                .putString("lat_0", Double.toString(DefaultLocations.FAVORITE_LAT))
+                .putString("lon_0", Double.toString(DefaultLocations.FAVORITE_LON))
+                .putString("name_1", "浪潮产业园")
+                .putString("lat_1", "30.0")
+                .putString("lon_1", "120.0")
+                .commit();
+        List<FavoritePlace> loaded = new FavoriteStore(context).load();
+        assertEquals(2, loaded.size());
+        assertEquals("M01楼", loaded.get(0).name);
+        assertEquals(DefaultLocations.FAVORITE_LAT, loaded.get(0).latitude, 0.0);
+        assertEquals(DefaultLocations.FAVORITE_LON, loaded.get(0).longitude, 0.0);
+        // A user-defined place at other coordinates keeps its own name.
+        assertEquals("浪潮产业园", loaded.get(1).name);
+        assertEquals(30.0, loaded.get(1).latitude, 0.0);
+        // The rename is persisted across store instances.
+        assertEquals("M01楼", new FavoriteStore(context).load().get(0).name);
+
+        // The short legacy name at the built-in coordinates is migrated too.
+        preferences.edit().clear()
+                .putBoolean("defaults_seeded_v1", true)
+                .putInt("count", 1)
+                .putString("name_0", "浪潮产业园")
+                .putString("lat_0", Double.toString(DefaultLocations.FAVORITE_LAT))
+                .putString("lon_0", Double.toString(DefaultLocations.FAVORITE_LON))
+                .commit();
+        List<FavoritePlace> shortName = new FavoriteStore(context).load();
+        assertEquals(1, shortName.size());
+        assertEquals("M01楼", shortName.get(0).name);
+        assertEquals(DefaultLocations.FAVORITE_LAT, shortName.get(0).latitude, 0.0);
+        assertEquals(DefaultLocations.FAVORITE_LON, shortName.get(0).longitude, 0.0);
     }
 
     @Test
